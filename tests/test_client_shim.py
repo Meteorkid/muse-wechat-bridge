@@ -14,8 +14,9 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 class ClientShimTest(unittest.TestCase):
     def test_shim_compares_prefix_not_executable_realpath(self):
         src = (ROOT / "ilink-client.py").read_text()
-        self.assertIn("sys.prefix", src)
-        self.assertNotIn("realpath(sys.executable)", src)
+        self.assertIn("realpath(sys.prefix)", src)
+        code = [ln for ln in src.splitlines() if not ln.lstrip().startswith("#")]
+        self.assertFalse(any("realpath(sys.executable)" in ln for ln in code))
 
 
 if __name__ == "__main__":
