@@ -1,0 +1,16 @@
+.venv/
+__pycache__/
+*.pyc
+data/
+*.bak-*
+session.json
+owner.json
+contacts.json
+send_ledger.json
+send_state.json
+quote_cache.json
+delivery_pending.json
+lifecycle.json
+send_audit.jsonl
+dead_letters.json
+media/

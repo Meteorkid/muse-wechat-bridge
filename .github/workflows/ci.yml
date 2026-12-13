@@ -1,0 +1,28 @@
+name: CI
+on:
+  push:
+    branches: [main]
+  pull_request:
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.10", "3.11", "3.12"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Install dependency
+        run: pip install -r requirements.txt
+      - name: Byte-compile and shell syntax
+        run: |
+          python -m py_compile ilink.py ilink-client.py
+          bash -n examples/muse-hook/ilink-watch.sh examples/muse-hook/ilink-warm-wait.sh scripts/check-bridge.sh
+      - name: No runtime phone-home
+        run: |
+          ! grep -nE 'api\.github\.com|raw\.githubusercontent\.com' ilink.py examples/muse-hook/*.sh
+      - name: Tests
+        run: python -m unittest discover -s tests -v

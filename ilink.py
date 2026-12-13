@@ -1,0 +1,3952 @@
+#!/usr/bin/env python3
+"""muse-wechat-bridge: iLink WeChat bot client for Muse.
+
+Security-first derivative of gfydfhcf/wechat-ilink-muse-bridge (MIT,
+see NOTICE.md). No self-update, no phone-home; runtime network access
+is restricted to validated WeChat domains.
+
+Usage:
+  ilink.py qrcode              # get login QR, save image, print QR_CODE:<id>
+  ilink.py status <qrcode>     # poll scan status once (JSON)
+  ilink.py login <qrcode>      # poll until confirmed (up to 300s), save token
+  ilink.py bind [seconds]      # one 10-min owner-binding window (first sender wins + welcome)
+  ilink.py poll                # fetch new messages since cursor (JSON; two-phase: see commit)
+  ilink.py commit              # commit a poll round (commit block via stdin): cursor + seen ids
+  ilink.py send <to> <ctx> <text> [--key <id>]  # send text reply (use - for stdin)
+  ilink.py proactive <to> <text> [--key <id>]   # proactive push via cached context_token
+  ilink.py typing <to> <start|stop>  # show/cancel the "typing..." indicator
+  ilink.py send-image <to> <ctx> <path> [--key <id>]   # reply with an image
+  ilink.py send-file <to> <ctx> <path> [--key <id>]    # reply with a file
+  ilink.py send-video <to> <ctx> <path> [--key <id>]   # reply with a video
+  ilink.py send-voice <to> <ctx> <path> <playtime_ms>   # voice msg (SILK@24k; NOTE: channel silently drops outbound voice)
+  ilink.py proactive-image <to> <path>    # proactive image via cached ctx
+  ilink.py proactive-file <to> <path>     # proactive file via cached ctx
+  ilink.py health [--offline]  # self-check: auth, queue, last poll (exit 0 ok / 1 warn / 2 bad)
+  ilink.py smoke-test [--no-send] [--to <owner>]  # end-to-end chain check: login probe, receive readiness, real text+image to owner, ledger (exit 0 ok / 1 fail)
+  ilink.py watchdog [--max-age-mins N]  # dead-man's switch: hook heartbeat freshness (exit 0 fresh/recovered/disabled, 1 stale)
+  ilink.py rotate-chatlog  # archive past-month chatlog.md lines into chatlog-YYYY-MM.md (exit 0)
+  ilink.py rollback [--hook-dir <dir>]  # restore ilink.py (+ hook scripts) from newest .bak-* backup (exit 0 ok / 1 fail)
+  ilink.py stats  # offline snapshot: today's exchanges/sends, ledger, quote cache, media, session, queue (exit 0)
+  ilink.py preflight  # pre-login env check: Python, cryptography, network, writable dirs (exit 0 ok / 1 fail)
+  ilink.py proactive-video <to> <path>    # proactive video via cached ctx
+  ilink.py notify-start|notify-stop      # one-shot lifecycle notice (state-guarded)
+  ilink.py doctor|status                 # local status summary (no network)
+  ilink.py dead-letters|uncertain|deferred  # inspect send outcome state
+  ilink.py uninstall [--confirm]         # preview/remove bridge-owned state only
+  ilink.py send-segments <to> <ctx> - [--key <id>]  # long text, resumable segments
+  ilink.py version-check|update-to|subscribe|unsubscribe  # disabled: manual updates only
+  ilink.py proactive-voice <to> <path> <playtime_ms>   # proactive voice (dropped by channel, see send-voice)
+
+  --key <id> is an idempotency key (e.g. the batch's first message_id):
+  a second invocation with the same key prints SEND_ALREADY_SENT and
+  does not call sendmessage again. A keyed send runs under an
+  inter-process ledger lock and persists its intent (with a stable
+  client_id) BEFORE calling sendmessage; only a confirmed success
+  flips the entry to sent, and a retry reuses the same client_id, so
+  the server's client_id dedupe covers the send-succeeded-but-
+  unconfirmed window too. Legacy ledger entries without a status
+  field (result 'ok') still count as sent. Every send attempt is also
+  appended to send_audit.jsonl in the data dir (timestamp, direction,
+  recipient, client_id, result, error type — never message text or
+  tokens). A retry under the same key with different text delivers at
+  most the first text — the deduped retry never re-delivers.
+"""
+import base64
+import contextlib
+from datetime import datetime
+import functools
+import inspect
+import io
+import json
+import os
+import random
+import re
+import sys
+import tempfile
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+
+try:
+    import fcntl
+except ImportError:  # Windows has no fcntl: the ledger lock degrades
+    fcntl = None  # to a no-op there (single-process use is unaffected).
+
+BASE_URL = "https://ilinkai.weixin.qq.com"
+# Data directory (session token, contacts cache, downloaded media).
+# Override with the ILINK_DATA_DIR environment variable. Everything in here is
+# PRIVATE (the session file is a login credential) — never commit it.
+BRIDGE = os.environ.get(
+    "ILINK_DATA_DIR",
+    os.path.join(os.path.dirname(os.path.abspath(__file__)), "data"),
+)
+def _env_int(name, default, lo, hi):
+    try:
+        return max(lo, min(hi, int(os.environ.get(name, default))))
+    except (TypeError, ValueError):
+        return default
+
+
+def _ensure_private_dir(path):
+    os.makedirs(path, exist_ok=True)
+    try:
+        os.chmod(path, 0o700)
+    except OSError:
+        pass
+
+
+_ensure_private_dir(BRIDGE)
+_ensure_private_dir(os.path.join(BRIDGE, "media"))
+SESSION_FILE = os.path.join(BRIDGE, "session.json")
+CONTACTS_FILE = os.path.join(BRIDGE, "contacts.json")  # from_user_id -> {context_token, updated_at}
+SEEN_FILE = os.path.join(BRIDGE, "seen_ids.json")  # delivered inbound message_ids (dedupe)
+SEND_AUDIT_FILE = os.path.join(BRIDGE, "send_audit.jsonl")  # one JSON line per send attempt
+SEND_LEDGER_FILE = os.path.join(BRIDGE, "send_ledger.json")  # idempotency key -> intent / successful send
+SEND_LEDGER_LOCK_FILE = os.path.join(BRIDGE, "send_ledger.lock")  # inter-process lock for keyed sends
+SEND_AUDIT_CAP = 1000  # audit lines kept; older lines are trimmed on write
+SEND_LEDGER_TTL = 86400  # ledger entries older than this are pruned on write
+DELIVERY_PENDING_FILE = os.path.join(BRIDGE, "delivery_pending.json")  # message_id -> {to, client_id, at, kind}: sent, echo not yet seen
+DELIVERY_ECHO_TIMEOUT = 120  # seconds without an echo before a sent message is reported no_echo
+DELIVERY_PENDING_CAP = 200  # entries kept; oldest pruned first on write
+QUOTE_CACHE_FILE = os.path.join(BRIDGE, "quote_cache.json")  # msg_id -> quoted original {text, kind, from, at, media_path?}; plus svr_id -> msg_id
+QUOTE_CACHE_LOCK_FILE = os.path.join(BRIDGE, "quote_cache.lock")  # inter-process lock for cache read-modify-write
+QUOTE_CACHE_TTL = _env_int("ILINK_QUOTE_CACHE_TTL_DAYS", 30, 0, 365) * 86400  # quoted originals older than this are pruned on write (mirrors official text retention)
+QUOTE_CACHE_CAP = _env_int("ILINK_QUOTE_CACHE_CAP", 10000, 0, 100000)  # entries kept; oldest pruned first on write (mirrors official per-account cap)
+MEDIA_MAX_BYTES = _env_int("ILINK_MEDIA_MAX_MB", 100, 1, 1024) * 1024 * 1024  # media sends refuse above this size:
+# the protocol needs the whole file AES-encrypted and uploaded in one
+# POST, so a send reads the file fully into memory (plus ciphertext).
+# Refusing up front beats letting a huge file exhaust process memory;
+# chunked upload would need a protocol change and is out of scope.
+# Downloads share the same cap (M3): an inbound item larger than this
+# is refused before its ciphertext can exhaust poll's memory.
+MEDIA_DIR = os.path.join(BRIDGE, "media")
+CDN_BASE_URL = "https://novac2c.cdn.weixin.qq.com/c2c"
+
+# --- Outbound URL allowlist -------------------------------------------------
+# Every server-supplied URL (media full_url, upload_full_url, login
+# redirect_host, session baseurl) must pass this before any request is
+# made. Only HTTPS on WeChat domains, no embedded credentials, no
+# non-standard ports, no fragments. Redirects are never followed
+# automatically (see _NoRedirectHandler), so a 30x cannot bounce a
+# request outside the allowlist either.
+_ALLOWED_HOST_SUFFIX = ".weixin.qq.com"
+
+
+def _host_allowed(host):
+    host = (host or "").strip().lower().rstrip(".")
+    return host == "weixin.qq.com" or host.endswith(_ALLOWED_HOST_SUFFIX)
+
+
+def validate_wechat_url(url):
+    """Return the normalized URL if allowed, else None."""
+    if not isinstance(url, str) or not url or len(url) > 4096:
+        return None
+    try:
+        parts = urllib.parse.urlsplit(url)
+        port = parts.port
+    except (ValueError, UnicodeError):
+        return None
+    if parts.scheme != "https":
+        return None
+    if parts.username or parts.password:
+        return None
+    if port not in (None, 443):
+        return None
+    if parts.fragment:
+        return None
+    host = (parts.hostname or "").lower()
+    if not _host_allowed(host):
+        return None
+    try:
+        host_ascii = host.encode("idna").decode("ascii")
+    except UnicodeError:
+        return None
+    netloc = host_ascii if port is None else f"{host_ascii}:443"
+    return urllib.parse.urlunsplit(
+        ("https", netloc, parts.path or "/", parts.query, ""))
+
+
+def validate_redirect_host(host):
+    """scaned_but_redirect carries a bare host; return https base or None."""
+    if not isinstance(host, str):
+        return None
+    host = host.strip().lower().rstrip(".")
+    if not host or any(c in host for c in "/:@?#[] "):
+        return None
+    if not _host_allowed(host):
+        return None
+    return f"https://{host}"
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None  # surface the 30x as HTTPError instead of following
+
+
+_OPENER = urllib.request.build_opener(_NoRedirectHandler)
+
+
+def _urlopen(req, timeout=None):
+    """urlopen that never follows redirects outside the allowlist."""
+    return _OPENER.open(req, timeout=timeout)
+
+
+def _redact(text, limit=200):
+    """Strip credential-looking material from a log/error string."""
+    text = str(text)
+    text = re.sub(r"(?i)(bot_token|context_token|verify_code|token)"
+                  r"([\"'\s:=]+)[^\"'\s,}]+", r"\1\2<redacted>", text)
+    text = re.sub(r"(?i)Bearer\s+[^\s\"']+", "Bearer <redacted>", text)
+    return text[:limit]
+
+
+# MessageItemType: TEXT=1, IMAGE=2, VOICE=3, FILE=4, VIDEO=5
+ITEM_TYPE_NAMES = {1: "text", 2: "image", 3: "voice", 4: "file", 5: "video"}
+ITEM_KEY = {2: "image_item", 3: "voice_item", 4: "file_item", 5: "video_item"}
+
+
+def _aes_ecb_decrypt(ciphertext: bytes, key: bytes) -> bytes:
+    from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+    from cryptography.hazmat.primitives.padding import PKCS7
+    cipher = Cipher(algorithms.AES(key), modes.ECB())
+    dec = cipher.decryptor()
+    padded = dec.update(ciphertext) + dec.finalize()
+    unpadder = PKCS7(128).unpadder()
+    return unpadder.update(padded) + unpadder.finalize()
+
+
+def _parse_aes_key(aes_key_b64: str) -> bytes:
+    raw = base64.b64decode(aes_key_b64)
+    if len(raw) == 16:
+        return raw
+    if len(raw) == 32:
+        try:
+            return bytes.fromhex(raw.decode("ascii"))
+        except ValueError:
+            pass
+    raise ValueError(f"bad aes_key length: {len(raw)}")
+
+
+def _http_get_range(url, start=0, timeout=60):
+    """GET url, optionally resuming from byte offset `start`.
+    Returns (status, data, total_len_or_None, complete_bool). IncompleteRead 被内部消化为 complete=False。"""
+    from http.client import IncompleteRead
+    req_headers = {"User-Agent": "Mozilla/5.0"}
+    if start:
+        req_headers["Range"] = f"bytes={start}-"
+    req = urllib.request.Request(url, headers=req_headers)
+    with _urlopen(req, timeout=timeout) as r:
+        status = r.status
+        total = None
+        cr = r.headers.get("Content-Range")  # e.g. "bytes 100-99183/99184"
+        if cr and "/" in cr:
+            try:
+                total = int(cr.rsplit("/", 1)[1])
+            except ValueError:
+                pass
+        if total is None:
+            cl = r.headers.get("Content-Length")
+            if cl:
+                try:
+                    # 206 的 Content-Length 是剩余字节数，200 的是全长
+                    total = int(cl) + (start if status == 206 else 0)
+                except ValueError:
+                    pass
+        try:
+            data = r.read()
+            complete = True
+        except IncompleteRead as e:
+            data = e.partial or b""
+            complete = False
+        return status, data, total, complete
+
+
+def download_media_item(item: dict, item_type: int):
+    """Download + AES-ECB decrypt an IMAGE/VOICE/FILE/VIDEO item. Returns saved path or None.
+    Diagnostics go to stderr only: poll's stdout is a machine-readable JSON
+    channel, and any extra line printed there corrupts the whole batch for
+    callers (hook jq / daemon json.loads) — regression-tested."""
+    key = ITEM_KEY.get(item_type)
+    if not key:
+        return None
+    sub = item.get(key) or {}
+    media = sub.get("media") or {}
+    aes_key_b64 = media.get("aes_key")
+    if not aes_key_b64:
+        aes_hex = sub.get("aeskey")
+        if aes_hex:
+            aes_key_b64 = base64.b64encode(bytes.fromhex(aes_hex)).decode("ascii")
+    if not aes_key_b64:
+        print(f"MEDIA_ERROR:no aes_key", file=sys.stderr, flush=True)
+        return None
+    aes_key = _parse_aes_key(aes_key_b64)
+    full_url = media.get("full_url")
+    eqp = media.get("encrypt_query_param")
+    if full_url:
+        url = validate_wechat_url(full_url)
+        if not url:
+            print("MEDIA_ERROR:full_url outside WeChat allowlist",
+                  file=sys.stderr, flush=True)
+            return None
+    elif eqp:
+        from urllib.parse import quote
+        url = f"{CDN_BASE_URL}/download?encrypted_query_param={quote(eqp, safe='')}"
+    else:
+        print(f"MEDIA_ERROR:no download url", file=sys.stderr, flush=True)
+        return None
+    ciphertext = b""
+    total = None
+    last_err = "no attempt"
+    for attempt in range(4):
+        try:
+            status, chunk, total, complete = _http_get_range(url, start=len(ciphertext), timeout=60)
+        except Exception as e:
+            last_err = f"{type(e).__name__}:{str(e)[:100]}"
+            time.sleep(2 * (attempt + 1))
+            continue
+        if total is not None and total > MEDIA_MAX_BYTES:
+            # M3: the send side refuses above MEDIA_MAX_BYTES; the
+            # download side used to have no cap at all. Refuse before
+            # any more bytes accumulate.
+            print(f"MEDIA_ERROR:too large {total}>{MEDIA_MAX_BYTES}",
+                  file=sys.stderr, flush=True)
+            return None
+        if status == 206 and len(ciphertext):
+            ciphertext += chunk
+        else:
+            # 200 或服务器忽略 Range：以本次响应为准（可能是不完整的，靠 complete/total 判断）
+            ciphertext = chunk
+        if len(ciphertext) > MEDIA_MAX_BYTES:
+            # A server that lies about total (or omits it) still
+            # cannot grow the buffer past the cap.
+            print(f"MEDIA_ERROR:too large {len(ciphertext)}>{MEDIA_MAX_BYTES}",
+                  file=sys.stderr, flush=True)
+            return None
+        last_err = "ok" if complete else f"short read {len(ciphertext)}/{total}"
+        if total is not None and len(ciphertext) >= total:
+            break
+        if complete and ciphertext:
+            break  # 无长度信息但一次读完，视为完成
+        time.sleep(2 * (attempt + 1))
+    if total is not None and len(ciphertext) < total:
+        print(f"MEDIA_ERROR:incomplete after retries {len(ciphertext)}/{total} last={last_err}", file=sys.stderr, flush=True)
+        return None
+    if not ciphertext:
+        print(f"MEDIA_ERROR:empty download last={last_err}", file=sys.stderr, flush=True)
+        return None
+    plaintext = _aes_ecb_decrypt(ciphertext, aes_key)
+    ext = {2: "jpg", 3: "silk", 4: "bin", 5: "mp4"}.get(item_type, "bin")
+    if item_type == 4:
+        fname = sub.get("file_name") or ""
+        if "." in fname:
+            ext = fname.rsplit(".", 1)[-1][:8]
+    _ensure_private_dir(MEDIA_DIR)
+    path = os.path.join(MEDIA_DIR, f"{int(time.time())}_{random.randint(0, 0xFFFFFF):06x}.{ext}")
+    with open(path, "wb") as f:
+        f.write(plaintext)
+    os.chmod(path, 0o600)
+    return path
+
+
+MEDIA_PRUNE_MAX_AGE_DAYS = _env_int("ILINK_MEDIA_TTL_DAYS", 30, 0, 3650)
+# original expires from the cache after the same window
+MEDIA_PRUNE_MAX_TOTAL_BYTES = _env_int("ILINK_MEDIA_MAX_TOTAL_MB", 500, 1, 102400) * 1024 * 1024
+
+
+def _quote_referenced_media_paths():
+    """(absolute paths, basenames) still referenced by the quote cache.
+    Pruning must never delete a file a live cache entry points at."""
+    try:
+        cache = _load_quote_cache()
+    except Exception:
+        return set(), set()
+    paths = set()
+    for ent in cache.get("by_id", {}).values():
+        p = (ent or {}).get("media_path")
+        if p:
+            paths.add(os.path.abspath(p))
+    return paths, {os.path.basename(p) for p in paths}
+
+
+def cmd_prune_media(max_age_days=MEDIA_PRUNE_MAX_AGE_DAYS,
+                    max_total_bytes=MEDIA_PRUNE_MAX_TOTAL_BYTES,
+                    dry_run=False):
+    """Delete downloaded media older than max_age_days, then oldest-first
+    down to max_total_bytes. Files still referenced by the quote cache
+    are exempt from both passes. Prints PRUNE_OK (or PRUNE_DRY_RUN)
+    deleted=N freed=BYTES skipped=M. A single unreadable/unremovable
+    file is skipped, never fatal."""
+    now = int(time.time())
+    cutoff = now - max_age_days * 86400
+    ref_paths, ref_names = _quote_referenced_media_paths()
+    try:
+        names = os.listdir(MEDIA_DIR)
+    except FileNotFoundError:
+        print("PRUNE_OK deleted=0 freed=0 skipped=0")
+        return 0
+    files = []
+    skipped = 0
+    for name in names:
+        path = os.path.join(MEDIA_DIR, name)
+        try:
+            st = os.stat(path)
+        except OSError:
+            skipped += 1
+            continue
+        if not os.path.isfile(path):
+            continue
+        files.append({"path": path, "mtime": int(st.st_mtime),
+                      "size": st.st_size})
+
+    def _exempt(f):
+        return (os.path.abspath(f["path"]) in ref_paths
+                or os.path.basename(f["path"]) in ref_names)
+
+    def _try_remove(f):
+        if dry_run:
+            return True
+        try:
+            os.remove(f["path"])
+        except OSError:
+            return False
+        return True
+
+    deleted = 0
+    freed = 0
+    kept = []
+    for f in files:
+        if f["mtime"] < cutoff and not _exempt(f):
+            if _try_remove(f):
+                deleted += 1
+                freed += f["size"]
+            else:
+                skipped += 1
+                kept.append(f)
+        else:
+            kept.append(f)
+    total = sum(f["size"] for f in kept)
+    if total > max_total_bytes:
+        for f in sorted(kept, key=lambda x: x["mtime"]):
+            if total <= max_total_bytes:
+                break
+            if _exempt(f):
+                continue
+            if _try_remove(f):
+                deleted += 1
+                freed += f["size"]
+                total -= f["size"]
+            else:
+                skipped += 1
+    print(f"{'PRUNE_DRY_RUN' if dry_run else 'PRUNE_OK'} "
+          f"deleted={deleted} freed={freed} skipped={skipped}")
+    return 0
+
+
+# --- Version / protocol identity -------------------------------------------
+# Security-first fork: there is deliberately NO runtime self-update, NO
+# periodic GitHub version check and NO subscription reminder. Updates are
+# manual: review a new release diff, then redeploy. The old commands stay
+# as explicit no-ops (see cmd_manual_update_only) so stale cron lines fail
+# loudly instead of silently fetching code. Runtime network access is
+# restricted to validated WeChat domains (see validate_wechat_url).
+VERSION = "0.1.0"
+# Single source of truth for the Tencent openclaw-weixin protocol
+# generation this client declares. channel_version must start with the
+# upstream three-part version; our own identity goes in the suffix.
+UPSTREAM_PROTOCOL_VERSION = "3.0.0"
+CHANNEL_VERSION = f"{UPSTREAM_PROTOCOL_VERSION}/muse-wechat-bridge-{VERSION}"
+BOT_AGENT_RAW = f"MuseWechatBridge/{VERSION}"
+ILINK_APP_ID = "bot"
+WATCHDOG_MAX_AGE_MINS = 30
+HOOK_SCRIPT_FILES = ("ilink-watch.sh", "ilink-warm-wait.sh")
+# Production observation (community skill notes): a cached context_token
+# stopped working for proactive sends after roughly 4.5 hours. This is an
+# operational warning threshold, not a protocol guarantee.
+CONTEXT_TOKEN_WARN_AGE_SECS = int(4.5 * 3600)
+
+
+def _sanitize_bot_agent(value):
+    """Clean bot_agent to an ASCII Name/Version token (max 256 bytes).
+
+    Mirrors the official client's rule: anything that does not look like
+    Name/Version is dropped (empty string)."""
+    value = (value or "").strip()
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}/"
+                        r"[A-Za-z0-9][A-Za-z0-9._+-]{0,63}", value):
+        return ""
+    return value[:256]
+
+
+BOT_AGENT = _sanitize_bot_agent(BOT_AGENT_RAW)
+
+
+def _client_version_code():
+    """iLink-App-ClientVersion: upstream version as 0x00MMNNPP decimal."""
+    parts = [int(x) for x in UPSTREAM_PROTOCOL_VERSION.split(".")[:3]]
+    while len(parts) < 3:
+        parts.append(0)
+    return str((parts[0] << 16) | (parts[1] << 8) | parts[2])
+
+
+def base_info():
+    """base_info for authenticated Bot POST requests."""
+    info = {"channel_version": CHANNEL_VERSION}
+    if BOT_AGENT:
+        info["bot_agent"] = BOT_AGENT
+    return info
+
+
+def cmd_manual_update_only(command="update"):
+    print(f"MANUAL_UPDATE_ONLY: {command} is disabled in "
+          "muse-wechat-bridge; review a new release diff and redeploy "
+          "manually. No network request was made.")
+    return 2
+
+
+def _atomic_write(path, writer, mode=0o600):
+    """Atomically replace path with writer(f) output (0600 by default)."""
+    tmp = f"{path}.tmp-{os.getpid()}-{threading.get_ident()}"
+    with open(tmp, "w") as f:
+        writer(f)
+    if mode is not None:
+        os.chmod(tmp, mode)
+    os.replace(tmp, path)
+
+
+def _json_file_readable(path):
+    """True when missing (fresh) or parseable; corrupt files are kept."""
+    if not os.path.exists(path):
+        return True
+    try:
+        with open(path) as f:
+            json.load(f)
+        return True
+    except (OSError, ValueError):
+        return False
+
+
+def load_contacts():
+    if os.path.exists(CONTACTS_FILE):
+        try:
+            with open(CONTACTS_FILE) as f:
+                data = json.load(f)
+        except Exception as e:
+            # Corrupt cache must not crash the whole command: warn on
+            # stderr (poll's stdout is machine-readable JSON) and fall
+            # back to an empty cache; the next poll rebuilds it.
+            print(f"WARNING: corrupt contacts file {CONTACTS_FILE}: {e}; "
+                  "treating as empty", file=sys.stderr, flush=True)
+            return {}
+        return data if isinstance(data, dict) else {}
+    return {}
+
+
+def save_contacts(c):
+    _ensure_private_dir(BRIDGE)
+    _atomic_write(CONTACTS_FILE, lambda f: json.dump(c, f))
+
+
+# --- Quote cache ------------------------------------------------------------
+# Why this exists: when the user quotes a message, the server's ref_msg
+# carries only the quoted message's id (full quotes) or id plus a
+# partial_text fragment (selective quotes) — never the original text.
+# Restoring the original therefore needs a local id -> text cache.
+# Sources: (1) poll records every inbound owner message and every bot
+# message echoed back in getupdates; (2) send/proactive/media record
+# their server message_id on confirmed success, so a reply is quotable
+# even before the next poll echoes it back.
+#
+# Deliberately NOT fail-closed like the send ledger: a lost or corrupt
+# cache only costs a future quote resolution (the worker sees the new
+# text without its quoted original) — it can never cause a duplicate
+# send — so a corrupt cache degrades to empty with a stderr warning
+# instead of aborting poll or send.
+
+def _load_quote_cache():
+    """Return {"by_id": {...}, "by_svr": {...}}. Missing or corrupt
+    files read as empty (see above for why this degrades instead of
+    failing closed)."""
+    try:
+        with open(QUOTE_CACHE_FILE) as f:
+            data = json.load(f)
+    except FileNotFoundError:
+        return {"by_id": {}, "by_svr": {}}
+    except (OSError, ValueError) as e:
+        print(f"WARNING: corrupt quote cache {QUOTE_CACHE_FILE}: {e}; "
+              f"treating as empty", file=sys.stderr, flush=True)
+        return {"by_id": {}, "by_svr": {}}
+    if not isinstance(data, dict):
+        print(f"WARNING: quote cache {QUOTE_CACHE_FILE} is not an object; "
+              f"treating as empty", file=sys.stderr, flush=True)
+        return {"by_id": {}, "by_svr": {}}
+    by_id = data.get("by_id") if isinstance(data.get("by_id"), dict) else {}
+    by_svr = data.get("by_svr") if isinstance(data.get("by_svr"), dict) else {}
+    return {"by_id": by_id, "by_svr": by_svr}
+
+
+def _trim_quote_cache(cache):
+    """Drop expired entries, then oldest-first down to the cap, then
+    drop svr mappings that no longer point at a live entry."""
+    now = int(time.time())
+    by_id = cache["by_id"]
+    for mid in [m for m, e in by_id.items()
+                if now - int(e.get("at", 0) or 0) > QUOTE_CACHE_TTL]:
+        del by_id[mid]
+    if len(by_id) > QUOTE_CACHE_CAP:
+        ordered = sorted(by_id.items(), key=lambda kv: kv[1].get("at", 0))
+        for mid, _ in ordered[:len(by_id) - QUOTE_CACHE_CAP]:
+            del by_id[mid]
+    cache["by_svr"] = {s: m for s, m in cache["by_svr"].items()
+                       if m in by_id}
+
+
+def _save_quote_cache(cache):
+    _trim_quote_cache(cache)
+    _atomic_write(QUOTE_CACHE_FILE,
+                  lambda f: json.dump(cache, f, ensure_ascii=False))
+
+
+def _quote_cache_upsert(entries, svr_map=None):
+    """Merge entries into the quote cache. Best-effort: never raises,
+    so a cache failure cannot change a poll/send outcome. entries maps
+    str(msg_id) -> {text, kind, from, at, media_path?}; svr_map maps
+    str(svr_id) -> str(msg_id), learned when a ref carries both."""
+    if not entries and not svr_map:
+        return
+    try:
+        fd = None
+        if fcntl is not None:
+            try:
+                fd = os.open(QUOTE_CACHE_LOCK_FILE,
+                             os.O_CREAT | os.O_RDWR, 0o600)
+                fcntl.flock(fd, fcntl.LOCK_EX)
+            except Exception:
+                # Proceed unlocked: a lost cache entry is harmless, and
+                # blocking poll/send on a lock would be worse.
+                fd = None
+        try:
+            cache = _load_quote_cache()
+            cache["by_id"].update(entries)
+            if svr_map:
+                cache["by_svr"].update(svr_map)
+            _save_quote_cache(cache)
+        finally:
+            if fd is not None:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+                finally:
+                    os.close(fd)
+    except Exception as e:
+        print(f"WARNING: quote cache upsert failed: {e}",
+              file=sys.stderr, flush=True)
+
+
+def _quote_media_descriptor(t, item):
+    if t == 2:
+        return "[图片]"
+    if t == 4:
+        name = (item.get("file_item") or {}).get("file_name", "")
+        return f"[文件：{name}]" if name else "[文件]"
+    if t == 5:
+        return "[视频]"
+    return ""
+
+
+def _quote_resolve(loaded, pending_entries, pending_svr, ref_msg):
+    """Resolve a raw ref_msg against the loaded cache plus entries cached
+    earlier in this same poll batch. Returns (entry_or_None,
+    fragment_or_None). Full quotes carry only the quoted msg_id;
+    selective quotes also carry partial_text (start/end characters +
+    md5). The captured start/end indices were both 0 and ambiguous, so
+    matching uses the characters, not the indices — and the fragment is
+    surfaced even on a cache miss, so a selective quote is at least
+    partly readable without any cache hit."""
+    if not isinstance(ref_msg, dict):
+        return None, None
+    ref_item = ref_msg.get("message_item") or {}
+    target = ref_item.get("msg_id") or ref_msg.get("msg_id")
+    if not target and ref_msg.get("svr_id"):
+        svr = str(ref_msg["svr_id"])
+        target = (pending_svr or {}).get(svr) or \
+            (loaded.get("by_svr") or {}).get(svr)
+    entry = None
+    if target:
+        entry = (pending_entries or {}).get(str(target)) or \
+            (loaded.get("by_id") or {}).get(str(target))
+    fragment = None
+    partial = ref_msg.get("partial_text") or {}
+    start, end = partial.get("start"), partial.get("end")
+    if start or end:
+        fragment = {"start": start, "end": end}
+    return entry, fragment
+
+
+# --- Inbound dedupe ---------------------------------------------------------
+# getupdates occasionally redelivers the same message (e.g. a response lost
+# after the cursor advanced). Processing one message_id twice means the
+# user gets two replies. poll is the only inbound path, so filter here and
+# both drivers (hook and daemon) are protected. An id is recorded as seen
+# when poll returns it — the same semantics as the cursor advancing
+# (delivered = returned by poll). Messages without a message_id cannot be
+# deduped and pass through.
+SEEN_CAP = 500  # keep the most recent 500 ids; older ones roll off
+
+def load_seen():
+    try:
+        with open(SEEN_FILE) as f:
+            ids = json.load(f)
+        return ids if isinstance(ids, list) else []
+    except Exception:
+        return []
+
+
+def save_seen(ids, keep=SEEN_CAP):
+    """Persist seen ids, keeping at most `keep` (default SEEN_CAP).
+
+    keep is max(SEEN_CAP, latest batch size) at the mark_seen call
+    site: a single batch larger than the cap must not roll off its
+    own early ids before the cursor is even written, or a failed
+    cursor write followed by a redelivery would slip past the filter
+    and duplicate replies."""
+    _ensure_private_dir(BRIDGE)
+    _atomic_write(SEEN_FILE, lambda f: json.dump(ids[-keep:], f))
+
+
+def filter_seen(raw_msgs):
+    """Split raw msgs into (kept, new_ids) by message_id — READ ONLY.
+
+    Ids are persisted by mark_seen() at commit time, after the caller
+    has durably queued the batch. Recording them here would lose
+    messages if the process died before queueing: the cursor would
+    already be advanced and the id marked, so the server would never
+    redeliver and a redelivery would be filtered out.
+    """
+    seen_set = set(load_seen())
+    kept, new_ids = [], []
+    for m in raw_msgs:
+        mid = m.get("message_id")
+        if mid is not None:
+            mid = str(mid)
+            if mid in seen_set:
+                continue
+            seen_set.add(mid)
+            new_ids.append(mid)
+        kept.append(m)
+    return kept, new_ids
+
+
+def mark_seen(ids):
+    """Persist message ids as delivered (the commit step of polling)."""
+    if not ids:
+        return
+    seen = load_seen()
+    have = set(seen)
+    merged = seen + [i for i in (str(x) for x in ids) if i not in have]
+    if len(merged) != len(seen) and _json_file_readable(SEEN_FILE):
+        # A corrupt seen file is left in place instead of being
+        # overwritten with just this batch: wiping the dedupe history
+        # could double-reply a redelivery.
+        save_seen(merged, keep=max(SEEN_CAP, len(ids)))
+
+
+def load_owner_ids():
+    """The owner allowlist: owner.json's `owner_ids` (several accounts of
+    the same human are fine), falling back to the legacy single
+    `owner_id`. A missing/empty owner.json yields an EMPTY set and poll
+    then denies everyone — deny-by-default is deliberate: the bot holds
+    the owner's memories and tools, so an unconfigured bridge must fail
+    closed, not open."""
+    try:
+        with open(os.path.join(BRIDGE, "owner.json")) as f:
+            data = json.load(f)
+    except Exception:
+        return set()
+    ids = list(data.get("owner_ids") or [])
+    if data.get("owner_id"):
+        ids.append(data["owner_id"])
+    return {str(i) for i in ids if i}
+
+
+def note_unknown_sender(from_id):
+    """Record a sender the allowlist turned away, in unknown_senders.json.
+
+    This is the approval queue: the deployer reads the ids here and adds
+    their own extra accounts to owner.json by hand. Only ids and counts
+    are kept — never message content. Capped at the 100 most recent
+    senders so a flood cannot grow the file without bound."""
+    path = os.path.join(BRIDGE, "unknown_senders.json")
+    try:
+        with open(path) as f:
+            book = json.load(f)
+    except Exception:
+        book = {}
+    if not _json_file_readable(path):
+        # Corrupt approval queue: leave it in place for inspection
+        # instead of overwriting it with just this sender.
+        return
+    now = int(time.time())
+    ent = book.get(from_id) or {"first_seen": now, "count": 0}
+    ent["last_seen"] = now
+    ent["count"] = ent.get("count", 0) + 1
+    book[from_id] = ent
+    if len(book) > 100:
+        book = dict(sorted(book.items(),
+                           key=lambda kv: kv[1].get("last_seen", 0))[-100:])
+    _atomic_write(path, lambda f: json.dump(book, f))
+
+
+# --- First-owner binding ----------------------------------------------------
+# Binding is a dedicated setup command, NOT part of normal polling: regular
+# poll stays deny-by-default forever. After QR login the deployer runs
+# `ilink.py bind`, which opens ONE bounded window (default 600s). The first
+# account to message the bot inside that window becomes the owner and gets
+# the welcome below. If the window lapses, bind exits with
+# BIND_TIMEOUT (exit 3) so the deploying agent can remind the human and run
+# bind again — an unattended, indefinitely open "first come wins" mode
+# would let a stranger seize a bridge whose owner file was lost.
+BIND_DEFAULT_SECONDS = 600
+WELCOME_MESSAGES = [
+    "欢迎使用 WeChat iLink Muse Bridge！",
+    "绑定成功，当前微信账号已设为 Owner。今后只有 Owner 以及你手动批准的账号可以与我聊天。",
+    "现在可以直接给我发送消息了。",
+]
+
+
+def _owner_path():
+    return os.path.join(BRIDGE, "owner.json")
+
+
+def _bind_state_path():
+    return os.path.join(BRIDGE, "bind_state.json")
+
+
+def _bind_lock_path():
+    return os.path.join(BRIDGE, "bind.lock")
+
+
+def _save_json_atomic(path, data):
+    _atomic_write(path, lambda f: json.dump(data, f, ensure_ascii=False))
+
+
+def save_owner(owner_id):
+    _save_json_atomic(_owner_path(),
+                      {"owner_id": owner_id, "owner_ids": [owner_id]})
+
+
+def load_bind_state():
+    try:
+        with open(_bind_state_path()) as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def save_bind_state(state):
+    _save_json_atomic(_bind_state_path(), state)
+
+
+def clear_bind_state():
+    try:
+        os.remove(_bind_state_path())
+    except FileNotFoundError:
+        pass
+
+
+def _bind_lock_token():
+    return f"{os.getpid()}-{random.randint(0, 0xFFFFFFFF):08x}"
+
+
+def _acquire_bind_lock():
+    """Single-window lock: two bind commands must never race for the first
+    sender. Returns (fd, token), or None when another window holds the
+    lock. A lock older than 15 minutes is treated as stale ONLY when
+    its owner pid is dead (or the lock file is unreadable) — a slow
+    holder past 900s must not lose its window to a second bind. The
+    token is verified on release, so a holder can never delete a lock
+    it does not own."""
+    path = _bind_lock_path()
+    for _ in range(2):
+        try:
+            fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        except FileExistsError:
+            try:
+                if time.time() - os.path.getmtime(path) > 900:
+                    try:
+                        with open(path) as f:
+                            old = json.load(f)
+                        pid = old.get("pid")
+                    except Exception:
+                        pid = None
+                    alive = False
+                    if pid:
+                        try:
+                            os.kill(pid, 0)
+                            alive = True
+                        except OSError:
+                            alive = False
+                    if not alive:
+                        os.remove(path)
+                        continue
+            except FileNotFoundError:
+                continue
+            return None
+        token = _bind_lock_token()
+        os.write(fd, json.dumps(
+            {"pid": os.getpid(), "token": token,
+             "started_at": int(time.time())}).encode())
+        return (fd, token)
+    return None
+
+
+def _release_bind_lock(lock):
+    """Release a lock from _acquire_bind_lock: only remove the lock
+    file when its token still matches (a stolen or replaced lock is
+    left alone). Accepts the (fd, token) tuple, or a bare fd for
+    backward compatibility (token check skipped)."""
+    if isinstance(lock, tuple):
+        fd, token = lock
+    else:
+        fd, token = lock, None
+    try:
+        os.close(fd)
+    except Exception:
+        pass
+    try:
+        if token is not None:
+            with open(_bind_lock_path()) as f:
+                current = json.load(f)
+            if current.get("token") != token:
+                return
+        os.remove(_bind_lock_path())
+    except (FileNotFoundError, ValueError, OSError):
+        pass
+
+
+def _send_welcome_segment(to_user_id, context_token, text, token, client_id):
+    """Send one welcome bubble. Network failures retry once with the SAME
+    client_id (same rule as cmd_send); application failures do not retry."""
+    for attempt in (1, 2):
+        try:
+            data = _send_raw(to_user_id, context_token, text, token,
+                             client_id=client_id)
+        except Exception as e:
+            if attempt == 1:
+                time.sleep(1)
+                continue
+            print(f"BIND_SEND_ERROR:{_redact(e)}", file=sys.stderr, flush=True)
+            return False, None
+        outcome = _classify_send_response(data, require_message_id=True)
+        if outcome == "ok":
+            return True, 0
+        if outcome == "token_expired":
+            return False, -14
+        return False, (_response_codes(data) or [0])[0]
+    return False, None
+
+
+def _deliver_pending_welcome(token):
+    """Send any unsent welcome bubbles for a claimed owner, then commit the
+    binding batch. Progress is persisted after every bubble, so re-running
+    bind after a crash resumes where it stopped instead of re-binding or
+    re-sending from scratch."""
+    state = load_bind_state()
+    owner_id = state.get("owner_id")
+    if not owner_id:
+        print("BIND_STATE_INVALID")
+        return 1
+    ctx = state.get("context_token")
+    if not ctx:
+        print("BIND_NO_CONTEXT_TOKEN")
+        return 1
+    claim = str(state.get("claim_id") or state.get("claimed_at") or "bind")
+    sent = int(state.get("welcome_sent") or 0)
+    while sent < len(WELCOME_MESSAGES):
+        client_id = f"muse-wechat-bind-{claim}-{sent}"
+        ok, code = _send_welcome_segment(owner_id, ctx,
+                                         WELCOME_MESSAGES[sent], token,
+                                         client_id)
+        if code == -14:
+            print("TOKEN_EXPIRED")
+            return 2
+        if not ok:
+            print(f"BIND_WELCOME_FAILED:{sent + 1}")
+            return 1
+        sent += 1
+        state["welcome_sent"] = sent
+        save_bind_state(state)
+    commit = state.get("commit") or {}
+    if commit.get("cursor") and _json_file_readable(SESSION_FILE):
+        s = load_session()
+        s["cursor"] = commit["cursor"]
+        save_session(s)
+    mark_seen(commit.get("ids") or [])
+    clear_bind_state()
+    print(f"BIND_OK:{owner_id}")
+    return 0
+
+
+def cmd_bind(wait_secs=BIND_DEFAULT_SECONDS):
+    """Open one owner-binding window and wait for the first message.
+
+    Exit codes: 0 bound (or already bound), 1 error / welcome pending,
+    2 token expired, 3 window timed out (remind the human, run again),
+    4 another bind window is already open."""
+    owners = load_owner_ids()
+    if owners and not load_bind_state():
+        primary = sorted(owners)[0]
+        print(f"ALREADY_BOUND:{primary}")
+        return 0
+    lock = _acquire_bind_lock()
+    if lock is None:
+        print("BIND_IN_PROGRESS")
+        return 4
+    try:
+        # Re-check under the lock: another window may have just finished.
+        owners = load_owner_ids()
+        state = load_bind_state()
+        s = load_session()
+        token = s.get("bot_token")
+        if not token:
+            print("NO_TOKEN")
+            return 1
+        if state and state.get("owner_id") in owners:
+            return _deliver_pending_welcome(token)
+        if owners:
+            clear_bind_state()
+            print(f"ALREADY_BOUND:{sorted(owners)[0]}")
+            return 0
+        if state:
+            clear_bind_state()  # stale claim whose owner file is gone
+
+        wait_secs = max(0, int(wait_secs))
+        print(f"BIND_WAITING:{wait_secs}", flush=True)
+        deadline = time.time() + wait_secs
+        buf = s.get("cursor", "")
+        while time.time() < deadline:
+            try:
+                data = api("POST", "ilink/bot/getupdates",
+                           {"get_updates_buf": buf,
+                            "base_info": base_info()},
+                           token=token, timeout=40)
+            except Exception as e:
+                print(f"BIND_ERROR:{_redact(e)}", file=sys.stderr, flush=True)
+                time.sleep(min(2, max(0, deadline - time.time())))
+                continue
+            if -14 in _response_codes(data):
+                print("TOKEN_EXPIRED")
+                return 2
+            new_buf = data.get("get_updates_buf") or buf
+            fresh, new_ids = filter_seen(data.get("msgs") or [])
+            winner = None
+            winner_ctx = None
+            for m in fresh:
+                if m.get("message_type") != 1:
+                    continue
+                sender = m.get("from_user_id")
+                if not sender:
+                    continue
+                if winner is None:
+                    winner = sender
+                    winner_ctx = m.get("context_token")
+                elif sender == winner:
+                    winner_ctx = m.get("context_token") or winner_ctx
+                else:
+                    # Same batch, different sender: too late — the first
+                    # sender wins; this one joins the approval queue.
+                    note_unknown_sender(sender)
+            if winner is None:
+                # Nothing claimable in this batch: commit it and keep
+                # waiting, so the normal driver never replays it later.
+                if new_buf != buf or new_ids:
+                    if new_buf and _json_file_readable(SESSION_FILE):
+                        s["cursor"] = new_buf
+                        save_session(s)
+                    mark_seen(new_ids)
+                    buf = new_buf
+                continue
+            # Claim first, welcome second: once owner.json exists the
+            # window is closed to everyone else, whatever happens next.
+            save_owner(winner)
+            if winner_ctx and _json_file_readable(CONTACTS_FILE):
+                # A corrupt contacts file is left alone (the winner's
+                # token refreshes on their next inbound message);
+                # overwriting it would wipe every cached token.
+                contacts = load_contacts()
+                now = int(time.time())
+                contacts[winner] = {"context_token": winner_ctx,
+                                    "updated_at": now,
+                                    "context_updated_at": now,
+                                    "last_inbound_at": now}
+                save_contacts(contacts)
+            source_id = next(
+                (str(m.get("message_id")) for m in fresh
+                 if m.get("from_user_id") == winner
+                 and m.get("message_id") is not None),
+                str(int(time.time())))
+            save_bind_state({
+                "owner_id": winner,
+                "context_token": winner_ctx,
+                "claim_id": source_id,
+                "claimed_at": int(time.time()),
+                "welcome_sent": 0,
+                "commit": {"cursor": new_buf, "ids": new_ids},
+            })
+            return _deliver_pending_welcome(token)
+        print("BIND_TIMEOUT")
+        return 3
+    finally:
+        _release_bind_lock(lock)
+
+
+def headers(token=None, mode="auth"):
+    """Request headers per the official 3.0 protocol notes.
+
+    mode="auth": authenticated Bot POST (JSON + AuthorizationType +
+    X-WECHAT-UIN + app headers + Bearer when a token is present).
+    mode="qrcode": get_bot_qrcode POST (JSON headers, no Authorization,
+    no base_info in the body).
+    mode="status": get_qrcode_status GET (app headers only; explicitly
+    no AuthorizationType / Authorization / X-WECHAT-UIN)."""
+    app = {"iLink-App-Id": ILINK_APP_ID,
+           "iLink-App-ClientVersion": _client_version_code()}
+    if mode == "status":
+        return app
+    h = {"Content-Type": "application/json",
+         "AuthorizationType": "ilink_bot_token",
+         "X-WECHAT-UIN": base64.b64encode(
+             str(random.randint(0, 0xFFFFFFFF)).encode()).decode()}
+    h.update(app)
+    if mode == "auth" and token:
+        h["Authorization"] = f"Bearer {token}"
+    return h
+
+
+def _api_base_url(explicit=None):
+    """Validated API base: explicit > session baseurl > fixed default.
+
+    A stored baseurl that fails the allowlist is ignored (never used),
+    so a poisoned session file cannot redirect API traffic."""
+    if explicit:
+        validated = validate_wechat_url(explicit)
+        return validated.rstrip("/") if validated else None
+    stored = load_session().get("baseurl") or ""
+    validated = validate_wechat_url(stored)
+    return validated.rstrip("/") if validated else BASE_URL
+
+
+def api(method, path, body=None, token=None, timeout=40, base_url=None,
+        header_mode="auth"):
+    base = _api_base_url(base_url)
+    if not base:
+        raise ValueError("API base URL outside WeChat allowlist")
+    if "://" in path or path.startswith("//"):
+        raise ValueError("API path must be relative")
+    url = f"{base.rstrip('/')}/{path.lstrip('/')}"
+    if not validate_wechat_url(url):
+        raise ValueError("API URL outside WeChat allowlist")
+    data = json.dumps(body).encode() if body is not None else None
+    req = urllib.request.Request(url, data=data,
+                                 headers=headers(token, header_mode),
+                                 method=method)
+    with _urlopen(req, timeout=timeout) as r:
+        return json.loads(r.read().decode())
+
+
+
+
+def load_session():
+    if os.path.exists(SESSION_FILE):
+        try:
+            with open(SESSION_FILE) as f:
+                data = json.load(f)
+        except Exception as e:
+            # Same rule as load_contacts: a corrupt session file degrades
+            # to "not logged in" (the caller's NO_TOKEN path) instead of
+            # crashing the command with a traceback.
+            print(f"WARNING: corrupt session file {SESSION_FILE}: {e}; "
+                  "treating as empty", file=sys.stderr, flush=True)
+            return {}
+        return data if isinstance(data, dict) else {}
+    return {}
+
+
+def save_session(s):
+    _ensure_private_dir(BRIDGE)
+    _atomic_write(SESSION_FILE, lambda f: json.dump(s, f))
+
+
+def _local_token_list():
+    """Recent local bot tokens for get_bot_qrcode (official: max 10,
+    may be empty). Only the current session token is known locally."""
+    token = load_session().get("bot_token")
+    return [token] if token else []
+
+
+def _fetch_qrcode():
+    """Fetch a fresh QR code from the FIXED API host (official 3.0:
+    POST get_bot_qrcode?bot_type=3 with local_token_list, no base_info,
+    no Authorization)."""
+    return api("POST", "ilink/bot/get_bot_qrcode?bot_type=3",
+               {"local_token_list": _local_token_list()},
+               base_url=BASE_URL, header_mode="qrcode")
+
+
+def _print_qrcode(data):
+    """Print a fetched QR code; returns the qrcode string.
+
+    A server-returned image URL is only surfaced when it passes the
+    WeChat allowlist; data: images are saved 0600 in the data dir."""
+    qrcode = data["qrcode"]
+    img = data.get("qrcode_img_content", "")
+    if isinstance(img, str) and img.startswith("data:image/"):
+        header, b64 = img.split(",", 1)
+        m = re.search(r"data:image/(\w+)", header)
+        ext = m.group(1) if m else "png"
+        if ext not in ("png", "jpg", "jpeg", "gif", "webp"):
+            ext = "png"
+        path = os.path.join(BRIDGE, f"qrcode.{ext}")
+        _ensure_private_dir(BRIDGE)
+        with open(path, "wb") as f:
+            f.write(base64.b64decode(b64))
+        os.chmod(path, 0o600)
+        print(f"QR_IMAGE:{path}")
+    elif isinstance(img, str) and img.startswith("http"):
+        url = validate_wechat_url(img)
+        if url:
+            print(f"QR_URL:{url}")
+        else:
+            print("QR_URL_REJECTED:outside WeChat allowlist",
+                  file=sys.stderr, flush=True)
+    print(f"QR_CODE:{qrcode}")
+    return qrcode
+
+
+def cmd_qrcode():
+    _print_qrcode(_fetch_qrcode())
+
+
+def _save_login_session(st):
+    """Persist a confirmed login. baseurl is stored ONLY when it passes
+    the allowlist, and is then actually used by api() (see _api_base_url)."""
+    s = load_session()
+    s["bot_token"] = st["bot_token"]
+    base = validate_wechat_url(st.get("baseurl") or "")
+    if base:
+        s["baseurl"] = base.rstrip("/")
+    else:
+        s.pop("baseurl", None)
+    for key in ("ilink_bot_id", "ilink_user_id"):
+        if st.get(key):
+            s[key] = st[key]
+    s["login_at"] = int(time.time())
+    save_session(s)
+    # Preferred binding: the scan itself identifies the owner. Only
+    # auto-bind when no owner exists yet; never overwrite an allowlist.
+    owner_id = st.get("ilink_user_id")
+    if owner_id and not load_owner_ids():
+        save_owner(str(owner_id))
+        print("OWNER_AUTO_BOUND:from ilink_user_id", flush=True)
+
+
+
+
+def cmd_login(qrcode, wait_secs=300):
+    """Poll QR status until confirmed (official 3.0 state machine).
+
+    - any status containing "need_verifycode" (including
+      confirmed_but_need_verifycode): read the PIN shown in WeChat from
+      stdin, send it as verify_code on the NEXT poll only; the PIN is
+      never printed or logged. A repeated need_verifycode means the
+      previous PIN was wrong.
+    - scaned: PIN accepted (discard it); waiting for confirmation.
+    - scaned_but_redirect + redirect_host: switch status polling to
+      https://<redirect_host> after allowlist validation.
+    - binded_redirect: already bound, no new credential is issued;
+      success only when a bot_token is present.
+    - verify_code_blocked / expired: fetch a fresh QR (max 3 refreshes
+      total, original deadline kept).
+    - wait / network errors: keep polling until the deadline."""
+    deadline = time.time() + wait_secs
+    refreshes = 0
+    pending_pin = None      # typed, to send on next poll
+    pin_sent = False        # a PIN rode the previous poll
+    status_base = BASE_URL
+    while time.time() < deadline:
+        path = ("ilink/bot/get_qrcode_status?qrcode="
+                + urllib.parse.quote(str(qrcode), safe=""))
+        if pending_pin:
+            path += "&verify_code=" + urllib.parse.quote(pending_pin,
+                                                          safe="")
+            pin_sent = True
+            pending_pin = None
+        try:
+            st = api("GET", path, timeout=35, base_url=status_base,
+                     header_mode="status")
+        except Exception as e:
+            print(f"STATUS_ERROR:{type(e).__name__}", flush=True)
+            time.sleep(3)
+            continue
+        if not isinstance(st, dict):
+            time.sleep(2)
+            continue
+        status = str(st.get("status") or "")
+        print(f"SCAN_STATUS:{status}", flush=True)
+        if "need_verifycode" in status:
+            # Includes confirmed_but_need_verifycode: not confirmed yet.
+            print("VERIFY_CODE_REQUIRED: type the code shown in WeChat "
+                  "and press Enter", flush=True)
+            try:
+                code = sys.stdin.readline().strip()
+            except Exception:
+                code = ""
+            pending_pin = code or None
+            pin_sent = False
+            continue
+        if status == "confirmed":
+            if st.get("bot_token"):
+                _save_login_session(st)
+                print("LOGIN_OK")
+                return 0
+            print("LOGIN_FAILED:confirmed_no_token")
+            return 1
+        if status == "binded_redirect" or st.get("binded_redirect"):
+            if st.get("bot_token"):
+                _save_login_session(st)
+                print("LOGIN_OK")
+                return 0
+            print("LOGIN_FAILED:binded_no_token")
+            return 1
+        if status == "scaned_but_redirect":
+            base = validate_redirect_host(st.get("redirect_host") or "")
+            if base:
+                status_base = base
+                print("LOGIN_REDIRECT_HOST:accepted", flush=True)
+            else:
+                print("LOGIN_REDIRECT_HOST:rejected", flush=True)
+            time.sleep(1)
+            continue
+        if status == "scaned":
+            pending_pin = None
+            pin_sent = False
+            time.sleep(1)
+            continue
+        if status in ("expired", "verify_code_blocked"):
+            if refreshes >= 3:
+                print(f"LOGIN_FAILED:{status}")
+                return 1
+            refreshes += 1
+            pending_pin = None
+            pin_sent = False
+            status_base = BASE_URL
+            try:
+                qrcode = _print_qrcode(_fetch_qrcode())
+            except Exception as e:
+                print(f"QR_REFRESH_ERROR:{type(e).__name__}", flush=True)
+                return 1
+            continue
+        if status in ("canceled", "cancelled"):
+            print(f"LOGIN_FAILED:{status}")
+            return 1
+        # wait / unknown: keep polling (official: errors read as wait)
+        time.sleep(2)
+    print("LOGIN_TIMEOUT")
+    return 1
+
+
+# --- Lifecycle notify (notifyStart / notifyStop) ----------------------------
+def _lifecycle_path():
+    return os.path.join(BRIDGE, "lifecycle.json")
+
+
+def _session_fingerprint():
+    import hashlib
+    sess = load_session()
+    raw = f"{sess.get('bot_token','')}|{sess.get('baseurl','')}"
+    return hashlib.sha256(raw.encode()).hexdigest()[:16]
+
+
+def cmd_notify(action):
+    """One-shot notifyStart/notifyStop per login session.
+
+    State file prevents duplicate notices for the same session;
+    failures never block the bridge (exit 0 with NOTIFY_SKIPPED/FAILED
+    detail), because the official client treats these as non-fatal."""
+    if action not in ("start", "stop"):
+        print("NOTIFY_BAD_ACTION")
+        return 2
+    sess = load_session()
+    token = sess.get("bot_token")
+    if not token:
+        print("NO_TOKEN")
+        return 1
+    fp = _session_fingerprint()
+    try:
+        with open(_lifecycle_path()) as f:
+            state = json.load(f)
+        if not isinstance(state, dict):
+            state = {}
+    except Exception:
+        state = {}
+    if state.get(action) == fp:
+        print(f"NOTIFY_{action.upper()}_SKIPPED:already sent for session")
+        return 0
+    path = f"ilink/bot/msg/notify{action}"
+    try:
+        api("POST", path, {"base_info": base_info()}, token=token,
+            timeout=15)
+    except Exception as e:
+        print(f"NOTIFY_{action.upper()}_FAILED:{type(e).__name__} "
+              "(non-fatal)", flush=True)
+        return 0
+    state[action] = fp
+    state[f"{action}_at"] = int(time.time())
+    if action == "stop":
+        state.pop("start", None)
+    else:
+        state.pop("stop", None)
+    try:
+        _atomic_write(_lifecycle_path(),
+                      lambda f: json.dump(state, f))
+    except Exception:
+        pass
+    print(f"NOTIFY_{action.upper()}_OK")
+    return 0
+
+
+# --- Token stale backoff ------------------------------------------------------
+# The official session-guard treats code -14 as "stale", not "expired":
+# pause, retry with the same token, and only declare expiry if -14
+# persists. Our previous behavior alerted "rescan now" on the first -14,
+# so a transient server-side hiccup would have sent the owner to
+# re-scan for nothing. Now a -14 inside the window reports TOKEN_STALE
+# (the hook stays silent and keeps polling); only a -14 streak longer
+# than the window reports TOKEN_EXPIRED. Any successful call clears the
+# marker, so a self-healed token starts a fresh window next time.
+TOKEN_STALE_FILE = os.path.join(BRIDGE, "token_stale.json")
+TOKEN_STALE_WINDOW = 3600
+
+
+def _note_token_stale():
+    """Record a -14 sighting. Returns seconds since the first -14 in
+    the current streak (0 on the first sighting)."""
+    now = int(time.time())
+    try:
+        with open(TOKEN_STALE_FILE) as f:
+            first = int(json.load(f).get("first_seen", now))
+    except Exception:
+        first = now
+    try:
+        _atomic_write(TOKEN_STALE_FILE,
+                      lambda f: json.dump({"first_seen": first}, f))
+    except Exception:
+        pass
+    return now - first
+
+
+def _clear_token_stale():
+    """Drop the stale marker: a successful call proves the token is
+    healthy again."""
+    try:
+        os.remove(TOKEN_STALE_FILE)
+    except OSError:
+        pass
+
+
+def _report_token_status():
+    """Map a -14 to its report: TOKEN_STALE (exit 3) inside the backoff
+    window, TOKEN_EXPIRED (exit 2) once the window elapsed. Prints the
+    marker and returns the exit code."""
+    if _note_token_stale() < TOKEN_STALE_WINDOW:
+        print("TOKEN_STALE")
+        return 3
+    _clear_token_stale()
+    print("TOKEN_EXPIRED")
+    return 2
+
+
+def cmd_poll():
+    s = load_session()
+    token = s.get("bot_token")
+    if not token:
+        print("NO_TOKEN")
+        return 1
+    buf = s.get("cursor", "")
+    try:
+        data = api("POST", "ilink/bot/getupdates",
+                   {"get_updates_buf": buf, "base_info": base_info()},
+                   token=token, timeout=40)
+    except Exception as e:
+        print(f"POLL_ERROR:{_redact(e)}")
+        return 1
+    if -14 in _response_codes(data):
+        return _report_token_status()
+    if not any(c != 0 for c in _response_codes(data)):
+        _clear_token_stale()
+    new_buf = data.get("get_updates_buf") or buf
+    fresh, new_ids = filter_seen(data.get("msgs") or [])
+    owners = load_owner_ids()
+    filtered_senders = []
+    msgs = []
+    contacts = load_contacts()
+    contacts_dirty = False  # L1: only write contacts when this round changed them
+    quote_cache = None  # L2: lazy — loaded on the first ref_msg, not every round
+    pending_entries = {}
+    pending_svr = {}
+    echo_ids = set()  # bot message_ids echoed back this round (delivery confirmations)
+    for m in fresh:
+        if m.get("message_type") == 2:
+            # The bot's own words echoed back: cache only, never queue.
+            # No media download here: a descriptor is enough for a
+            # future quote lookup, and the send path already records
+            # the full text of bot messages it sent.
+            parts = []
+            kinds = []
+            for item in m.get("item_list") or []:
+                t = item.get("type") or 0
+                if t == 1:
+                    tx = (item.get("text_item") or {}).get("text", "")
+                    if tx:
+                        parts.append(tx)
+                        kinds.append("text")
+                elif t in (2, 4, 5):
+                    parts.append(_quote_media_descriptor(t, item))
+                    kinds.append(ITEM_TYPE_NAMES.get(t, "text"))
+            if parts and m.get("message_id"):
+                pending_entries[str(m["message_id"])] = {
+                    "text": "\n".join(parts), "kind": kinds[0],
+                    "from": "bot", "at": int(time.time())}
+            if m.get("message_id"):
+                # Echo of a message this bot sent: the delivery
+                # confirmation signal (issue #8, item 3). The id alone
+                # confirms it, even when the item list is empty.
+                echo_ids.add(str(m["message_id"]))
+            continue
+        if m.get("message_type") != 1:  # 只要用户发来的消息
+            continue
+        from_id = m.get("from_user_id")
+        if from_id is not None:
+            from_id = str(from_id)
+        if from_id not in owners:
+            # Owner allowlist (code-enforced): a stranger's message is
+            # never queued, never wakes the worker and never lands in
+            # the contacts cache. Its id stays in new_ids, so the commit
+            # step still advances past it — the server will not redeliver
+            # it and the queue cannot jam on it. The sender is noted in
+            # unknown_senders.json for manual approval (e.g. the owner
+            # messaging from a second account).
+            if from_id:
+                note_unknown_sender(from_id)
+                filtered_senders.append(from_id)
+            continue
+        ctx = m.get("context_token")
+        if from_id and ctx:
+            # Merge, don't replace: the entry may also carry a cached
+            # typing_ticket, which a whole-entry overwrite would drop
+            # on every inbound message (forcing a getconfig re-fetch
+            # exactly when typing is needed most).
+            now = int(time.time())
+            contacts.setdefault(from_id, {}).update(
+                {"context_token": ctx, "updated_at": now,
+                 "context_updated_at": now, "last_inbound_at": now})
+            contacts_dirty = True
+        cache_parts = []
+        cache_kinds = []
+        cache_media_path = None
+        for item in m.get("item_list") or []:
+            t = item.get("type") or 0
+            kind = ITEM_TYPE_NAMES.get(t, f"unknown_{t}")
+            entry = {"from_user_id": from_id, "context_token": ctx, "kind": kind,
+                     "message_id": m.get("message_id")}
+            if t == 1:  # TEXT
+                entry["text"] = (item.get("text_item") or {}).get("text", "")
+                if entry["text"]:
+                    cache_parts.append(entry["text"])
+                    cache_kinds.append("text")
+            elif t == 3:  # VOICE: 可能带语音转写文本
+                entry["text"] = (item.get("voice_item") or {}).get("text", "")
+                entry["voice_duration_ms"] = (item.get("voice_item") or {}).get("playtime", 0)
+                if entry["text"]:
+                    cache_parts.append(entry["text"])
+                    cache_kinds.append("voice")
+                try:
+                    p = download_media_item(item, t)
+                    if p:
+                        entry["media_path"] = p
+                        cache_media_path = p
+                except Exception as e:
+                    entry["media_error"] = str(e)[:100]
+            elif t in (2, 4, 5):  # IMAGE / FILE / VIDEO
+                if t == 4:
+                    entry["file_name"] = (item.get("file_item") or {}).get("file_name", "")
+                cache_parts.append(_quote_media_descriptor(t, item))
+                cache_kinds.append(ITEM_TYPE_NAMES.get(t, "text"))
+                try:
+                    p = download_media_item(item, t)
+                    if p:
+                        entry["media_path"] = p
+                        cache_media_path = p
+                    else:
+                        entry["media_error"] = "download failed"
+                except Exception as e:
+                    entry["media_error"] = str(e)[:100]
+            else:
+                # Unknown item type: never drop silently. The worker
+                # must at least see that something arrived; the id
+                # still flows into the commit block, so the cursor
+                # advances exactly as before — only the loss is fixed.
+                entry["text"] = f"[未知消息类型 {t}]"
+            ref_msg = item.get("ref_msg")
+            if isinstance(ref_msg, dict) and ref_msg:
+                ref_item = ref_msg.get("message_item") or {}
+                if ref_item.get("msg_id"):
+                    entry["ref_msg_id"] = str(ref_item["msg_id"])
+                if ref_msg.get("svr_id"):
+                    entry["ref_svr_id"] = str(ref_msg["svr_id"])
+                    if ref_item.get("msg_id"):
+                        # Learn the svr -> msg mapping for later quotes
+                        # that carry only svr_id.
+                        pending_svr[str(ref_msg["svr_id"])] = str(ref_item["msg_id"])
+                if ref_msg.get("title"):
+                    entry["quoted_title"] = ref_msg["title"]
+                if quote_cache is None:
+                    quote_cache = _load_quote_cache()
+                resolved, fragment = _quote_resolve(
+                    quote_cache, pending_entries, pending_svr, ref_msg)
+                if resolved:
+                    if resolved.get("text"):
+                        entry["quoted_text"] = resolved["text"]
+                    entry["quoted_kind"] = resolved.get("kind", "text")
+                    if resolved.get("media_path"):
+                        entry["quoted_media_path"] = resolved["media_path"]
+                if fragment:
+                    entry["quoted_fragment"] = fragment
+            msgs.append(entry)
+        if (cache_parts or cache_media_path) and m.get("message_id"):
+            cache_entry = {"text": "\n".join(cache_parts),
+                           "kind": cache_kinds[0] if cache_kinds else "text",
+                           "from": "user", "at": int(time.time())}
+            if cache_media_path:
+                cache_entry["media_path"] = cache_media_path
+            pending_entries[str(m["message_id"])] = cache_entry
+    if pending_entries or pending_svr:
+        _quote_cache_upsert(pending_entries, pending_svr)
+    if contacts_dirty and _json_file_readable(CONTACTS_FILE):
+        # Skip the save when the file on disk is corrupt: the merged
+        # dict would otherwise overwrite every cached context token
+        # with just this round's sender. The tokens refresh on the
+        # next inbound message; the corrupt file stays for inspection.
+        save_contacts(contacts)
+    # Async echo check (issue #8, item 3): confirm sent messages
+    # against this round's echoes; never raises, never resends.
+    _check_delivery_pending(echo_ids)
+    # Two-phase commit: do NOT advance the cursor or record seen ids
+    # here. The caller (hook script / daemon) queues the batch durably,
+    # then submits the commit block below via `ilink.py commit`. A crash
+    # before that simply re-fetches the same batch next poll — messages
+    # may duplicate, but they are never lost.
+    print(json.dumps({"msgs": msgs,
+                      "filtered": {"dropped": len(filtered_senders),
+                                   "senders": sorted(set(filtered_senders))},
+                      "commit": {"cursor": new_buf, "ids": new_ids}},
+                     ensure_ascii=False))
+    return 0
+
+
+def cmd_commit():
+    """Commit one poll round: record delivered ids + advance the cursor.
+    Reads the commit block from stdin: {"cursor": ..., "ids": [...]}.
+    Call only after the batch is durably queued. Idempotent.
+
+    Order matters: seen ids are persisted BEFORE the cursor. If the
+    process dies between the two writes, the un-advanced cursor makes
+    the server redeliver the batch, and the recorded seen ids filter
+    the redelivery out — a duplicate poll, not a duplicate reply. The
+    old order (cursor first) could lose the seen write and let a
+    redelivery through as a fresh message."""
+    try:
+        payload = json.load(sys.stdin)
+    except Exception as e:
+        print(f"COMMIT_ERROR:bad stdin: {e}")
+        return 1
+    if not isinstance(payload, dict):
+        print("COMMIT_ERROR:payload must be an object")
+        return 1
+    ids = payload.get("ids") or []
+    if not isinstance(ids, list):
+        # A string id list would otherwise be recorded char by char
+        # into seen_ids, polluting the dedupe filter.
+        print("COMMIT_ERROR:ids must be a list")
+        return 1
+    cursor = payload.get("cursor")
+    if cursor is not None and not isinstance(cursor, str):
+        print("COMMIT_ERROR:cursor must be a string")
+        return 1
+    mark_seen(ids)
+    if cursor and _json_file_readable(SESSION_FILE):
+        # A corrupt session file must never be overwritten with a
+        # cursor-only dict (that would wipe bot_token): skip the
+        # cursor save, the next poll re-fetches the batch and the
+        # seen ids filter it.
+        s = load_session()
+        s["cursor"] = cursor
+        save_session(s)
+    print("COMMIT_OK")
+    return 0
+
+
+def _send_raw(to_user_id, context_token, text, token, client_id=None):
+    if client_id is None:
+        client_id = f"muse-wechat-{random.randint(0, 0xFFFFFFFF):08x}"
+    body = {
+        "msg": {
+            "from_user_id": "",
+            "to_user_id": to_user_id,
+            "client_id": client_id,
+            "message_type": 2,
+            "message_state": 2,
+            "item_list": [{"type": 1, "text_item": {"text": text}}],
+        },
+        "base_info": base_info(),
+    }
+    if context_token:
+        body["msg"]["context_token"] = context_token
+    return api("POST", "ilink/bot/sendmessage", body, token=token, timeout=40)
+
+
+# --- Send audit log + idempotency ledger ------------------------------------
+# The 2026-10-23 duplicate-send diagnosis showed the failure mode is a
+# second, independent send invocation (fresh client_id), which server-side
+# client_id dedupe cannot stop. The audit log makes the next incident
+# provable in minutes; the ledger makes a repeated invocation with the
+# same key a no-op. Neither file ever carries message text or tokens —
+# only ids, outcomes and error type names.
+
+def _audit_send(direction, to_user_id, client_id, result, error=None,
+                attempt=1, elapsed_ms=None):
+    """Append one JSON line to the send audit log. Never raises: a logging
+    failure must not change the outcome of the send itself."""
+    try:
+        entry = {"ts": int(time.time()), "direction": direction,
+                 "to": to_user_id, "client_id": client_id,
+                 "result": result, "attempt": attempt}
+        if error:
+            entry["error"] = error
+        if elapsed_ms is not None:
+            entry["elapsed_ms"] = elapsed_ms
+        with open(SEND_AUDIT_FILE, "a") as f:
+            f.write(json.dumps(entry, ensure_ascii=False) + "\n")
+        try:
+            os.chmod(SEND_AUDIT_FILE, 0o600)
+        except Exception:
+            pass
+        try:
+            with open(SEND_AUDIT_FILE) as f:
+                lines = f.readlines()
+        except Exception:
+            return
+        if len(lines) > SEND_AUDIT_CAP:
+            _atomic_write(SEND_AUDIT_FILE,
+                          lambda f: f.writelines(lines[-SEND_AUDIT_CAP:]))
+    except Exception:
+        pass
+
+
+class LedgerCorrupt(Exception):
+    """Send ledger file exists but is unusable: unparseable JSON, a
+    non-object top level, or unreadable for a reason other than
+    'not there yet'. Callers must fail closed on this — never fall
+    back to an empty ledger, because an empty ledger forgets every
+    recorded success and the next retry of an old key would send with
+    a fresh client_id the server cannot dedupe against."""
+
+
+def _load_delivery_pending():
+    """Pending echo confirmations: {message_id: {to, client_id, at, kind}}.
+    Fail-open on purpose: a damaged file reads as empty instead of
+    aborting the poll round — a missed confirmation is a lost signal,
+    never a lost message."""
+    try:
+        with open(DELIVERY_PENDING_FILE) as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except (FileNotFoundError, ValueError, OSError):
+        return {}
+
+
+def _record_delivery_pending(message_id, to_user_id, client_id, kind):
+    """Note a successfully sent message for echo confirmation.
+    Never raises and never changes the send outcome: a failure to
+    record only loses the confirmation signal."""
+    try:
+        pending = _load_delivery_pending()
+        pending[str(message_id)] = {
+            "to": to_user_id, "client_id": client_id,
+            "at": int(time.time()), "kind": kind}
+        if len(pending) > DELIVERY_PENDING_CAP:
+            for mid in sorted(pending,
+                              key=lambda m: pending[m].get("at", 0)
+                              )[:len(pending) - DELIVERY_PENDING_CAP]:
+                del pending[mid]
+        _atomic_write(DELIVERY_PENDING_FILE,
+                      lambda f: json.dump(pending, f))
+    except Exception:
+        pass
+
+
+def _check_delivery_pending(echo_ids, now=None):
+    """Match this poll round's bot echoes against pending sends.
+    Returns (confirmed, unconfirmed) message_id lists. An echo within
+    the timeout confirms the send; an entry older than
+    DELIVERY_ECHO_TIMEOUT with no echo is reported no_echo in the
+    audit log and dropped. Never raises: a failure here must not
+    break the poll round. Never resends: an unconfirmed message may
+    still have been delivered, so the only action is the audit line."""
+    now = int(now if now is not None else time.time())
+    try:
+        pending = _load_delivery_pending()
+    except Exception:
+        return [], []
+    if not pending:
+        return [], []
+    confirmed = [mid for mid in pending if mid in echo_ids]
+    unconfirmed = [mid for mid, ent in pending.items()
+                   if mid not in echo_ids
+                   and now - int(ent.get("at", 0)) > DELIVERY_ECHO_TIMEOUT]
+    if not confirmed and not unconfirmed:
+        return [], []
+    try:
+        for mid in unconfirmed:
+            ent = pending.get(mid) or {}
+            _audit_send("delivery", ent.get("to") or "",
+                        ent.get("client_id") or "", "no_echo")
+        for mid in confirmed + unconfirmed:
+            pending.pop(mid, None)
+        _atomic_write(DELIVERY_PENDING_FILE,
+                      lambda f: json.dump(pending, f))
+    except Exception:
+        pass
+    return confirmed, unconfirmed
+
+
+def _load_send_ledger():
+    """key -> {client_id, at, result}. A missing file reads as empty
+    (fresh deploy). Anything else unusable raises LedgerCorrupt.
+
+    The corrupt file is deliberately left in place for operator
+    inspection — do NOT auto-quarantine-and-continue: quarantining and
+    then proceeding would make the very next send see an empty ledger
+    again, which is exactly the silent fallback this refuses. Manual
+    recovery: inspect the file, then move it away; the ledger rebuilds
+    empty, and the old keys' dedupe history is lost with it — the
+    accepted cost of a human intervening on a damaged file."""
+    try:
+        with open(SEND_LEDGER_FILE) as f:
+            data = json.load(f)
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError) as e:
+        raise LedgerCorrupt(f"send ledger unreadable: {e}")
+    if not isinstance(data, dict):
+        raise LedgerCorrupt("send ledger is not an object")
+    return data
+
+
+def _record_send_ledger(key, client_id):
+    """Backwards-compatible alias: record a successful send under key.
+    New code uses _mark_send_ledger_sent; both write the same entry,
+    and both propagate a write failure instead of swallowing it."""
+    _mark_send_ledger_sent(key, client_id)
+
+
+def _ledger_entry_is_sent(ent):
+    """A fresh 'sent' entry counts as delivered. Entries written before
+    the intent upgrade carry no status field but result 'ok': those are
+    legacy successes and count the same, so old ledger files stay valid."""
+    if not ent:
+        return False
+    if ent.get("status") == "sent":
+        return True
+    return ent.get("status") is None and ent.get("result") == "ok"
+
+
+def _ledger_entry_is_fresh(ent):
+    try:
+        return int(time.time()) - int(ent.get("at", 0)) < SEND_LEDGER_TTL
+    except (TypeError, ValueError):
+        return False
+
+
+def _check_send_ledger(key):
+    """Return the recorded entry for key if it is a fresh success, else None.
+    Propagates LedgerCorrupt: no current caller uses this (sends go
+    through _resolve_send_intent), but a corrupt ledger must never be
+    reported as 'not sent' from any entry point."""
+    if not key:
+        return None
+    ent = _load_send_ledger().get(key)
+    if not _ledger_entry_is_sent(ent) or not _ledger_entry_is_fresh(ent):
+        return None
+    return ent
+
+
+def _write_send_ledger(book):
+    """Atomic ledger write (tmp + replace). Raises on failure, on
+    purpose: a ledger write is a correctness gate, not a best-effort
+    log — callers must not treat a failed write as success (a lost
+    intent means a later retry gets a fresh client_id and the server
+    dedupe can no longer cover it). tmp+replace already gives
+    atomicity; no fsync by design (a torn write is impossible, a lost
+    write is reported loudly instead)."""
+    _atomic_write(SEND_LEDGER_FILE, lambda f: json.dump(book, f))
+
+
+def _prune_send_ledger(book, now):
+    # now is kept for call-site clarity; freshness itself is judged
+    # against the current clock (a few seconds of skew is immaterial
+    # next to a 24h TTL). Non-dict entries are dropped as malformed.
+    return {k: v for k, v in book.items()
+            if isinstance(v, dict) and _ledger_entry_is_fresh(v)}
+
+
+_ledger_lock_state = threading.local()
+
+
+@contextlib.contextmanager
+def _send_ledger_lock():
+    """Inter-process lock for a keyed send, held across check, intent
+    write, API call and result marking — so two processes racing on the
+    same key cannot both decide 'not sent yet'. Re-entrant within one
+    thread (the decorator below and the helpers share it); across
+    processes/threads fcntl serializes.
+
+    Fail-closed, with one platform exception: where fcntl is
+    unavailable (non-POSIX platforms) the lock is a no-op and only the
+    intent/client_id reuse still applies — documented, not silent, and
+    the only case that degrades. Where fcntl IS available but opening
+    the lock file or flock fails, this raises instead of proceeding
+    unlocked: an unlocked keyed send could race another process into
+    the same 'not sent yet' decision the lock exists to prevent."""
+    state = _ledger_lock_state
+    if getattr(state, "depth", 0) > 0:
+        state.depth += 1
+        try:
+            yield
+        finally:
+            state.depth -= 1
+        return
+    fd = None
+    if fcntl is not None:
+        try:
+            fd = os.open(SEND_LEDGER_LOCK_FILE,
+                         os.O_CREAT | os.O_RDWR, 0o600)
+            fcntl.flock(fd, fcntl.LOCK_EX)
+        except Exception:
+            if fd is not None:
+                os.close(fd)
+            raise
+    state.depth = 1
+    try:
+        yield
+    finally:
+        state.depth = 0
+        if fd is not None:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            finally:
+                os.close(fd)
+
+
+def _keyed_send_locked(func):
+    """Decorator: a call carrying a --key runs entirely inside the
+    ledger lock; keyless sends are untouched (no lock, no behaviour
+    change). The key is the function's `key` argument, positional or
+    keyword. A lock-acquire failure aborts the send before any ledger
+    read or API call: LOCK_ERROR, exit 1, audit row — never an
+    unlocked send. (Only the acquire step is converted; exceptions
+    from the send itself are the function's own to report, and
+    release-step failures are best-effort — the lock was held for
+    the whole critical section either way.)"""
+    @functools.wraps(func)
+    def wrapper(*args, **kwargs):
+        try:
+            bound = inspect.signature(func).bind_partial(*args, **kwargs)
+            key = bound.arguments.get("key")
+        except Exception:
+            key = kwargs.get("key")
+        if not key:
+            return func(*args, **kwargs)
+        lock = _send_ledger_lock()
+        try:
+            lock.__enter__()
+        except Exception as e:
+            direction = {"cmd_send": "send", "cmd_proactive": "proactive",
+                         "cmd_send_media": "media",
+                         "cmd_proactive_media": "media"}.get(
+                             func.__name__, "send")
+            to_user_id = args[0] if args else None
+            _audit_send(direction, to_user_id, None, "lock_error",
+                        error=type(e).__name__)
+            print(f"LOCK_ERROR:{_redact(e)}")
+            return 1
+        try:
+            return func(*args, **kwargs)
+        finally:
+            try:
+                lock.__exit__(None, None, None)
+            except Exception:
+                pass
+    return wrapper
+
+
+def _resolve_send_intent(key):
+    """Under the ledger lock: return (client_id, already_sent).
+
+    First call for a key persists an intent {client_id, at, status}
+    BEFORE any API call; a later call with the same key reuses that
+    client_id. Only a confirmed success flips the entry to 'sent'.
+    Application failures and exceptions leave the intent in place, so a
+    retry reuses the same client_id — and the server dedupes by
+    client_id (verified live 2026-10-23), so a 'sent but unconfirmed'
+    retry does not deliver twice. One accepted semantic: if a retry
+    carries different text under the same key, the user keeps at most
+    the first text, because the deduped retry never re-delivers.
+    Raises if the intent itself cannot be persisted: the caller must
+    abort BEFORE any API call, or the send would go out with a
+    client_id no retry could ever reuse."""
+    now = int(time.time())
+    book = _load_send_ledger()
+    ent = book.get(key)
+    if ent and _ledger_entry_is_fresh(ent):
+        if _ledger_entry_is_sent(ent):
+            return ent.get("client_id"), True
+        if ent.get("status") == "intent" and ent.get("client_id"):
+            return ent["client_id"], False
+    client_id = f"muse-wechat-{random.randint(0, 0xFFFFFFFF):08x}"
+    book = _prune_send_ledger(book, now)
+    book[key] = {"client_id": client_id, "at": now, "status": "intent"}
+    _write_send_ledger(book)
+    return client_id, False
+
+
+def _mark_send_ledger_sent(key, client_id):
+    """Flip a key's intent to 'sent' after a confirmed success.
+    Raises on write failure, and also on a corrupt ledger load (the
+    load happens here too, so a damaged file surfaces through the
+    same caller path): either way the caller reports LEDGER_WRITE_FAILED,
+    not success, per the unconfirmed-send semantics below.
+    Raises on write failure: the caller must NOT report success then,
+    because the ledger still says 'intent'. The caller reports the
+    send as unconfirmed (nonzero exit, no SEND_OK), so its driver does
+    not commit the batch and a later retry reuses the same client_id —
+    and the server's client_id dedupe then covers the resend, so the
+    user still receives exactly one message. A silent success here
+    would be worse than a loud retry: the next invocation would send
+    again believing nothing was recorded, and only the dedupe would
+    (usually) save it."""
+    now = int(time.time())
+    book = _prune_send_ledger(_load_send_ledger(), now)
+    book[key] = {"client_id": client_id, "at": now,
+                 "status": "sent", "result": "ok"}
+    _write_send_ledger(book)
+
+
+# --- Send outcome state machine ---------------------------------------------
+# Explicit server rejection -> dead_letter (queryable, no auto retry).
+# Transport exception / unconfirmed result -> uncertain (paused until a
+# human checks and re-sends with --confirm-uncertain, reusing client_id).
+# ret/errcode -2 -> deferred_context (wait for a fresh inbound message to
+# refresh context_token, then re-send; never dead-lettered).
+# Metadata only: no message body, no token, no CDN parameters.
+def _send_state_path():
+    return os.path.join(BRIDGE, "send_state.json")
+
+
+def _load_send_state():
+    try:
+        with open(_send_state_path()) as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def _record_send_state(key, client_id, to_user_id, kind, status,
+                       error=None):
+    state_key = str(key or client_id or "")
+    if not state_key:
+        return
+    book = _load_send_state()
+    if status == "sent":
+        book.pop(state_key, None)
+    else:
+        book[state_key] = {
+            "status": status, "client_id": client_id, "to": to_user_id,
+            "kind": kind, "at": int(time.time()),
+            "error": _redact(error, 120) if error else None}
+    try:
+        _atomic_write(_send_state_path(),
+                      lambda f: json.dump(book, f, ensure_ascii=False))
+    except Exception:
+        pass
+
+
+def _send_state_for(key):
+    if not key:
+        return None
+    ent = _load_send_state().get(str(key))
+    return ent if isinstance(ent, dict) else None
+
+
+def _blocked_send_state(key, confirm_uncertain=False):
+    """Return (exit_code, message) when a keyed resend must pause."""
+    ent = _send_state_for(key)
+    if not ent or confirm_uncertain:
+        return None
+    status = ent.get("status")
+    if status == "uncertain":
+        return (1, "SEND_UNCERTAIN:previous attempt outcome unknown; "
+                   "check WeChat first, then re-send the same --key "
+                   "with --confirm-uncertain")
+    if status == "dead_letter":
+        return (1, "SEND_DEAD_LETTER:server explicitly rejected this "
+                   "key; inspect with `ilink.py dead-letters`, fix the "
+                   "cause, then re-send with --confirm-uncertain")
+    if status == "deferred_context":
+        return (1, "SEND_DEFERRED_CONTEXT:waiting for a fresh inbound "
+                   "message to refresh context_token; re-send with "
+                   "--confirm-uncertain after the owner messages the bot")
+    return None
+
+
+def cmd_send_state_list(status):
+    book = _load_send_state()
+    rows = [(k, v) for k, v in sorted(book.items())
+            if isinstance(v, dict) and v.get("status") == status]
+    print(f"{status.upper()}_COUNT:{len(rows)}")
+    for key, ent in rows:
+        print(json.dumps({"key": key, **ent}, ensure_ascii=False))
+    return 0
+
+
+def _response_codes(data):
+    """All business codes a response may carry (code / ret / errcode)."""
+    codes = []
+    for key in ("code", "ret", "errcode"):
+        value = data.get(key)
+        if isinstance(value, bool):
+            continue
+        if isinstance(value, (int, float)):
+            codes.append(int(value))
+        elif isinstance(value, str) and re.fullmatch(r"-?\d+", value):
+            codes.append(int(value))
+    return codes
+
+
+def _is_context_expired(data):
+    """Stale context_token signature: ret/errcode -2 or prepare failed."""
+    if -2 in _response_codes(data):
+        return True
+    return "prepare failed" in str(data.get("errmsg", "")).lower()
+
+
+def _classify_send_response(data, require_message_id=False):
+    """'ok' | 'token_expired' | 'context_expired' | 'app_error'.
+
+    Official rules: ret/errcode -14 means the login session is paused/
+    expired; any other non-zero ret is a send failure. Text and media
+    sends both require message_id (a code-0 reply without one is a
+    silent drop, not a success)."""
+    if not isinstance(data, dict):
+        return "app_error"
+    codes = _response_codes(data)
+    if -14 in codes:
+        return "token_expired"
+    if _is_context_expired(data):
+        return "context_expired"
+    if any(c != 0 for c in codes):
+        return "app_error"
+    if require_message_id and not data.get("message_id"):
+        return "app_error"
+    return "ok"
+
+
+def _context_age_secs(contact, now=None):
+    """Age of the cached context_token / last inbound, or None."""
+    if not isinstance(contact, dict):
+        return None
+    stamp = (contact.get("context_updated_at")
+             or contact.get("last_inbound_at")
+             or contact.get("updated_at"))
+    if not isinstance(stamp, (int, float)):
+        return None
+    return max(0, int((now or time.time()) - stamp))
+
+
+def _report_context_expired(contact):
+    age = _context_age_secs(contact)
+    age_text = f"context_age_secs={age}" if age is not None else \
+        "context_age_secs=unknown"
+    print(f"PROACTIVE_CONTEXT_EXPIRED:{age_text} "
+          "cached context_token is stale; ask the owner to send any "
+          "WeChat message to the bot to refresh it, then retry the "
+          "push. Not retrying blindly and no re-scan is needed.")
+    return 1
+
+
+def _warn_if_context_stale(contact):
+    age = _context_age_secs(contact)
+    if age is not None and age > CONTEXT_TOKEN_WARN_AGE_SECS:
+        print(f"PROACTIVE_CONTEXT_STALE:context_age_secs={age} "
+              f"(>~4.5h observed window; push may fail until the owner "
+              "messages the bot again)", file=sys.stderr, flush=True)
+    return age
+
+
+
+
+def _validate_send_text(text):
+    """发送正文守卫：空正文、或以 -- 开头的正文一律拒绝。
+    2026-10-27 00:11 事故：worker 的 send 命令丢了正文占位符 '-'，
+    '--key' 滑进正文位置被原样发出。桥此前对正文无任何校验，
+    于是标志被当成消息发给了用户。本守卫让这类传错只报错、不发出。
+    返回 None 表示通过，否则返回错误码。"""
+    if text is None or text.strip() == "":
+        return "SEND_TEXT_EMPTY"
+    if text.strip().startswith("--"):
+        return "SEND_TEXT_LOOKS_LIKE_FLAG"
+    return None
+
+
+@_keyed_send_locked
+def cmd_proactive(to_user_id, text, key=None, confirm_uncertain=False):
+    """主动推送：用缓存 context_token 只尝试一次。
+
+    ret/errcode -2（context 过期/窗口问题）不盲目去掉 token 重试：
+    记 deferred_context，等主人发一条新消息刷新后再补发。传输异常
+    记 uncertain；服务端明确拒绝记 dead_letter。"""
+    s = load_session()
+    token = s.get("bot_token")
+    if not token:
+        print("NO_TOKEN")
+        return 1
+    if text == "-":
+        text = sys.stdin.read()
+    _text_err = _validate_send_text(text)
+    if _text_err:
+        _audit_send("proactive", to_user_id, None, "refused", error=_text_err)
+        print(f"{_text_err}: refusing to send empty or flag-like text")
+        return 1
+    blocked = _blocked_send_state(key, confirm_uncertain)
+    if blocked:
+        print(blocked[1])
+        return blocked[0]
+    if key:
+        try:
+            client_id, already_sent = _resolve_send_intent(key)
+        except LedgerCorrupt as e:
+            _audit_send("proactive", to_user_id, None, "ledger_error",
+                        error=type(e).__name__)
+            print(f"LEDGER_CORRUPT:{_redact(e)}")
+            return 1
+        except Exception as e:
+            _audit_send("proactive", to_user_id, None, "ledger_error",
+                        error=type(e).__name__)
+            print(f"LEDGER_ERROR:{_redact(e)}")
+            return 1
+        if already_sent:
+            print("SEND_ALREADY_SENT")
+            return 0
+    else:
+        client_id = f"muse-wechat-{random.randint(0, 0xFFFFFFFF):08x}"
+    contact = load_contacts().get(to_user_id) or {}
+    ctx = contact.get("context_token")
+    if not ctx:
+        print("NO_CONTEXT_TOKEN:ask the owner to send any WeChat "
+              "message to the bot first")
+        return 1
+    _warn_if_context_stale(contact)
+    try:
+        t0 = time.time()
+        data = _send_raw(to_user_id, ctx, text, token, client_id=client_id)
+    except Exception as e:
+        _audit_send("proactive", to_user_id, client_id, "exception",
+                    error=type(e).__name__, attempt=1)
+        _record_send_state(key, client_id, to_user_id, "proactive",
+                           "uncertain", type(e).__name__)
+        print(f"SEND_UNCERTAIN:{type(e).__name__} outcome unknown; "
+              "check WeChat before re-sending")
+        return 1
+    outcome = _classify_send_response(data, require_message_id=True)
+    _audit_send("proactive", to_user_id, client_id,
+                "ok" if outcome == "ok" else "app_error",
+                elapsed_ms=int((time.time() - t0) * 1000), attempt=1)
+    if outcome == "token_expired":
+        return _report_token_status()
+    if outcome == "context_expired":
+        _record_send_state(key, client_id, to_user_id, "proactive",
+                           "deferred_context", "ret=-2")
+        return _report_context_expired(contact)
+    if outcome != "ok":
+        _record_send_state(key, client_id, to_user_id, "proactive",
+                           "dead_letter", _redact(data))
+        print(f"PROACTIVE_FAILED:{_redact(data)}")
+        return 1
+    if key:
+        try:
+            _mark_send_ledger_sent(key, client_id)
+        except Exception as e:
+            _audit_send("proactive", to_user_id, client_id, "ledger_error",
+                        error=type(e).__name__)
+            _record_send_state(key, client_id, to_user_id, "proactive",
+                               "uncertain", "ledger_write_failed")
+            print(f"LEDGER_WRITE_FAILED:{_redact(e)}")
+            return 1
+    _record_send_state(key, client_id, to_user_id, "proactive", "sent")
+    if data.get("message_id"):
+        _quote_cache_upsert({str(data["message_id"]): {
+            "text": text, "kind": "text", "from": "bot",
+            "at": int(time.time())}})
+        _record_delivery_pending(str(data["message_id"]), to_user_id,
+                                 client_id, "text")
+    _clear_token_stale()
+    print("PROACTIVE_OK")
+    return 0
+
+
+@_keyed_send_locked
+def cmd_send(to_user_id, context_token, text, key=None,
+             confirm_uncertain=False):
+    """发送回复，只尝试一次：明确拒绝进死信，传输异常标 uncertain，
+    -2 记 deferred_context。人工核对后用同一 --key 加
+    --confirm-uncertain 续发，复用原 client_id 由服务端去重。"""
+    s = load_session()
+    token = s.get("bot_token")
+    if not token:
+        print("NO_TOKEN")
+        return 1
+    if text == "-":
+        text = sys.stdin.read()
+    _text_err = _validate_send_text(text)
+    if _text_err:
+        _audit_send("send", to_user_id, None, "refused", error=_text_err)
+        print(f"{_text_err}: refusing to send empty or flag-like text")
+        return 1
+    blocked = _blocked_send_state(key, confirm_uncertain)
+    if blocked:
+        print(blocked[1])
+        return blocked[0]
+    if key:
+        try:
+            client_id, already_sent = _resolve_send_intent(key)
+        except LedgerCorrupt as e:
+            _audit_send("send", to_user_id, None, "ledger_error",
+                        error=type(e).__name__)
+            print(f"LEDGER_CORRUPT:{_redact(e)}")
+            return 1
+        except Exception as e:
+            _audit_send("send", to_user_id, None, "ledger_error",
+                        error=type(e).__name__)
+            print(f"LEDGER_ERROR:{_redact(e)}")
+            return 1
+        if already_sent:
+            print("SEND_ALREADY_SENT")
+            return 0
+    else:
+        client_id = f"muse-wechat-{random.randint(0, 0xFFFFFFFF):08x}"
+    body = {
+        "msg": {
+            "from_user_id": "",
+            "to_user_id": to_user_id,
+            "client_id": client_id,
+            "message_type": 2,
+            "message_state": 2,
+            "item_list": [{"type": 1, "text_item": {"text": text}}],
+        },
+        "base_info": base_info(),
+    }
+    if context_token:
+        body["msg"]["context_token"] = context_token
+    try:
+        t0 = time.time()
+        data = api("POST", "ilink/bot/sendmessage", body, token=token,
+                   timeout=40)
+    except Exception as e:
+        _audit_send("send", to_user_id, client_id, "exception",
+                    error=type(e).__name__, attempt=1)
+        _record_send_state(key, client_id, to_user_id, "send",
+                           "uncertain", type(e).__name__)
+        print(f"SEND_UNCERTAIN:{type(e).__name__} outcome unknown; "
+              "check WeChat before re-sending")
+        return 1
+    outcome = _classify_send_response(data, require_message_id=True)
+    _audit_send("send", to_user_id, client_id,
+                "ok" if outcome == "ok" else "app_error",
+                elapsed_ms=int((time.time() - t0) * 1000), attempt=1)
+    if outcome == "token_expired":
+        return _report_token_status()
+    if outcome == "context_expired":
+        _record_send_state(key, client_id, to_user_id, "send",
+                           "deferred_context", "ret=-2")
+        return _report_context_expired(
+            load_contacts().get(to_user_id) or {})
+    if outcome != "ok":
+        _record_send_state(key, client_id, to_user_id, "send",
+                           "dead_letter", _redact(data))
+        print(f"SEND_FAILED:{_redact(data)}")
+        return 1
+    if key:
+        try:
+            _mark_send_ledger_sent(key, client_id)
+        except Exception as e:
+            _audit_send("send", to_user_id, client_id, "ledger_error",
+                        error=type(e).__name__)
+            _record_send_state(key, client_id, to_user_id, "send",
+                               "uncertain", "ledger_write_failed")
+            print(f"LEDGER_WRITE_FAILED:{_redact(e)}")
+            return 1
+    _record_send_state(key, client_id, to_user_id, "send", "sent")
+    if data.get("message_id"):
+        _quote_cache_upsert({str(data["message_id"]): {
+            "text": text, "kind": "text", "from": "bot",
+            "at": int(time.time())}})
+        _record_delivery_pending(str(data["message_id"]), to_user_id,
+                                 client_id, "text")
+    _clear_token_stale()
+    print("SEND_OK")
+    return 0
+
+
+def _split_segments(text, max_chars=1800):
+    """Split long text on paragraph/sentence boundaries (no hard cut
+    unless a single sentence exceeds the cap)."""
+    text = (text or "").strip()
+    if not text:
+        return []
+    units = []
+    for para in re.split(r"\n{2,}", text):
+        para = para.strip()
+        if not para:
+            continue
+        if len(para) <= max_chars:
+            units.append(para)
+            continue
+        buf = ""
+        for sent in re.split(r"(?<=[。！？!?；;])", para):
+            if buf and len(buf) + len(sent) > max_chars:
+                units.append(buf)
+                buf = sent
+            else:
+                buf += sent
+            while len(buf) > max_chars:
+                units.append(buf[:max_chars])
+                buf = buf[max_chars:]
+        if buf:
+            units.append(buf)
+    segments, buf = [], ""
+    for unit in units:
+        if buf and len(buf) + 2 + len(unit) > max_chars:
+            segments.append(buf)
+            buf = unit
+        else:
+            buf = f"{buf}\n\n{unit}" if buf else unit
+    if buf:
+        segments.append(buf)
+    return segments
+
+
+def cmd_send_segments(to_user_id, context_token, text, key=None,
+                      confirm_uncertain=False):
+    """Send long text segment by segment with per-segment idempotency
+    keys (<key>-1, <key>-2, ...). Re-running skips confirmed segments
+    via the ledger and resumes at the first unconfirmed one."""
+    if text == "-":
+        text = sys.stdin.read()
+    segments = _split_segments(text)
+    if not segments:
+        print("SEND_TEXT_EMPTY: refusing to send empty text")
+        return 1
+    base_key = key or f"segments-{int(time.time())}"
+    for i, segment in enumerate(segments, 1):
+        code = cmd_send(to_user_id, context_token, segment,
+                        key=f"{base_key}-{i}",
+                        confirm_uncertain=confirm_uncertain)
+        print(f"SEGMENT_PROGRESS:{i}/{len(segments)} code={code}",
+              flush=True)
+        if code != 0:
+            return code
+    print("SEND_SEGMENTS_OK")
+    return 0
+
+
+def _typing_ticket(to_user_id, token, force=False):
+    """取（或刷新）某用户的 typing_ticket，缓存在 contacts 里（TTL 9 分钟）。"""
+    contacts = load_contacts()
+    entry = contacts.get(to_user_id) or {}
+    now = int(time.time())
+    if (not force and entry.get("typing_ticket")
+            and now - entry.get("typing_ticket_at", 0) < 540):
+        return entry["typing_ticket"]
+    ctx = entry.get("context_token")
+    if not ctx:
+        return None
+    data = api("POST", "ilink/bot/getconfig",
+               {"ilink_user_id": to_user_id, "context_token": ctx,
+                "base_info": base_info()},
+               token=token, timeout=20)
+    ticket = data.get("typing_ticket")
+    if ticket:
+        entry["typing_ticket"] = ticket
+        entry["typing_ticket_at"] = now
+        contacts[to_user_id] = entry
+        save_contacts(contacts)
+    return ticket
+
+
+def cmd_typing(to_user_id, status_word):
+    """显示/取消"正在输入"状态：status_word = start | stop。这是装饰性功能，
+    失败绝不影响正常回复流程（调用方应忽略失败）。"""
+    status = {"start": 1, "stop": 2}.get(status_word)
+    if status is None:
+        print("TYPING_BAD_STATUS")
+        return 2
+    s = load_session()
+    token = s.get("bot_token")
+    if not token:
+        print("NO_TOKEN")
+        return 1
+    try:
+        ticket = _typing_ticket(to_user_id, token)
+        if not ticket:
+            print("NO_TYPING_TICKET")
+            return 1
+        data = api("POST", "ilink/bot/sendtyping",
+                   {"ilink_user_id": to_user_id, "typing_ticket": ticket,
+                    "status": status,
+                    "base_info": base_info()},
+                   token=token, timeout=20)
+        if data.get("ret", 0) != 0:
+            # ticket 可能已失效，强制刷新后重试一次；刷新仍无票据时
+            # 直接报错，不要发一次必然失败的请求。
+            ticket = _typing_ticket(to_user_id, token, force=True)
+            if not ticket:
+                print("NO_TYPING_TICKET")
+                return 1
+            data = api("POST", "ilink/bot/sendtyping",
+                       {"ilink_user_id": to_user_id, "typing_ticket": ticket,
+                        "status": status,
+                        "base_info": base_info()},
+                       token=token, timeout=20)
+            if data.get("ret", 0) != 0:
+                print(f"TYPING_FAILED:{_redact(data)}")
+                return 1
+    except Exception as e:
+        print(f"TYPING_ERROR:{_redact(e)}")
+        return 1
+    print("TYPING_OK")
+    return 0
+
+
+def _aes_ecb_encrypt(data: bytes, key: bytes) -> bytes:
+    from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+    from cryptography.hazmat.primitives.padding import PKCS7
+    padder = PKCS7(128).padder()
+    padded = padder.update(data) + padder.finalize()
+    enc = Cipher(algorithms.AES(key), modes.ECB()).encryptor()
+    return enc.update(padded) + enc.finalize()
+
+
+def _send_item_raw(to_user_id, context_token, item, token, client_id=None):
+    """sendmessage 的通用封装：item 是任意 MessageItem（文本/图片/文件）。"""
+    if client_id is None:
+        client_id = f"muse-wechat-{random.randint(0, 0xFFFFFFFF):08x}"
+    body = {
+        "msg": {
+            "from_user_id": "",
+            "to_user_id": to_user_id,
+            "client_id": client_id,
+            "message_type": 2,
+            "message_state": 2,
+            "item_list": [item],
+        },
+        "base_info": base_info(),
+    }
+    if context_token:
+        body["msg"]["context_token"] = context_token
+    return api("POST", "ilink/bot/sendmessage", body, token=token, timeout=40)
+
+
+def _upload_media(to_user_id, data, media_type, token):
+    """把媒体字节加密上传到微信 CDN。返回构造消息 item 所需的字段 dict。
+    协议要点（实测）：getuploadurl 的 aeskey 传 hex 字符串；消息里
+    CDNMedia.aes_key 用 base64(hex 字符串)；CDN 上传响应头 x-encrypted-param
+    即下载参数。"""
+    import hashlib
+    from urllib.parse import quote
+    key = os.urandom(16)
+    aeskey_hex = key.hex()
+    filekey = "%032x" % random.getrandbits(128)
+    ciphertext = _aes_ecb_encrypt(data, key)
+    # 注意：getuploadurl 的 media_type 是另一套枚举（1=IMG, 2=VID, 3=FILE, 4=VOICE），
+    # 与消息 item 类型（2=IMAGE, 4=FILE）不同，必须映射。
+    upload_type = {2: 1, 3: 4, 4: 3, 5: 2}[media_type]
+    body = {
+        "filekey": filekey,
+        "media_type": upload_type,
+        "to_user_id": to_user_id,
+        "rawsize": len(data),
+        "rawfilemd5": hashlib.md5(data).hexdigest(),
+        "filesize": len(ciphertext),
+        "aeskey": aeskey_hex,
+        "no_need_thumb": True,
+        "base_info": base_info(),
+    }
+    r = api("POST", "ilink/bot/getuploadurl", body, token=token, timeout=20)
+    upload_param = r.get("upload_param")
+    full_url = r.get("upload_full_url")
+    if not upload_param and not full_url:
+        raise RuntimeError("getuploadurl: no upload_param/upload_full_url")
+    # Prefer a server-provided full upload URL only when it passes the
+    # WeChat allowlist; otherwise fall back to the constructed CDN URL.
+    validated_full = validate_wechat_url(full_url) if full_url else None
+    if full_url and not validated_full and not upload_param:
+        raise RuntimeError("upload_full_url outside WeChat allowlist")
+    url = validated_full or (
+        f"{CDN_BASE_URL}/upload?encrypted_query_param="
+        f"{quote(upload_param, safe='')}&filekey={filekey}")
+    req = urllib.request.Request(url, data=ciphertext, method="POST",
+                                 headers={"Content-Type": "application/octet-stream"})
+    with _urlopen(req, timeout=120) as resp:
+        download_param = resp.headers.get("x-encrypted-param")
+    if not download_param:
+        raise RuntimeError("CDN upload: no x-encrypted-param header")
+    return {
+        "media": {"encrypt_query_param": download_param,
+                  "aes_key": base64.b64encode(aeskey_hex.encode("ascii")).decode("ascii"),
+                  "encrypt_type": 1},
+        "md5": body["rawfilemd5"],
+        "rawsize": len(data),
+        "cipher_size": len(ciphertext),
+    }
+
+
+def _media_item(path, up, media_type, playtime_ms=0):
+    if media_type == 2:  # IMAGE
+        return {"type": 2, "image_item": {"media": up["media"],
+                                          "mid_size": up["cipher_size"]}}
+    if media_type == 3:  # VOICE (experimental): audio must be SILK@24kHz
+        # NOTE: the iLink channel silently drops outbound voice items —
+        # the API returns success but the client never shows them
+        # (verified live 2026-10-22; other SDKs document the same).
+        # Kept for completeness; send audio as FILE (wav) instead.
+        return {"type": 3, "voice_item": {"media": up["media"],
+                                          "encode_type": 6,
+                                          "bits_per_sample": 16,
+                                          "sample_rate": 24000,
+                                          "playtime": int(playtime_ms)}}
+    if media_type == 5:  # VIDEO (thumb optional: getuploadurl says no_need_thumb)
+        return {"type": 5, "video_item": {"media": up["media"],
+                                          "video_size": up["cipher_size"]}}
+    # FILE
+    return {"type": 4, "file_item": {"media": up["media"],
+                                     "file_name": os.path.basename(path),
+                                     "md5": up["md5"],
+                                     "len": str(up["rawsize"])}}
+
+
+@_keyed_send_locked
+def cmd_send_media(to_user_id, context_token, path, media_type, playtime_ms=0, key=None, confirm_uncertain=False):
+    """发送图片/视频/文件（回复模式，需 context_token）。"""
+    s = load_session()
+    token = s.get("bot_token")
+    if not token:
+        print("NO_TOKEN")
+        return 1
+    blocked = _blocked_send_state(key, confirm_uncertain)
+    if blocked:
+        print(blocked[1])
+        return blocked[0]
+    if key:
+        try:
+            client_id, already_sent = _resolve_send_intent(key)
+        except LedgerCorrupt as e:
+            _audit_send("media", to_user_id, None, "ledger_error",
+                        error=type(e).__name__)
+            print(f"LEDGER_CORRUPT:{_redact(e)}")
+            return 1
+        except Exception as e:
+            # Intent not persisted: abort BEFORE any read or API call.
+            _audit_send("media", to_user_id, None, "ledger_error",
+                        error=type(e).__name__)
+            print(f"LEDGER_ERROR:{_redact(e)}")
+            return 1
+        if already_sent:
+            print("SEND_ALREADY_SENT")
+            return 0
+    try:
+        if os.path.getsize(path) > MEDIA_MAX_BYTES:
+            print(f"MEDIA_TOO_LARGE:{os.path.basename(path)} exceeds "
+                  f"{MEDIA_MAX_BYTES} bytes, refusing to read it fully "
+                  f"into memory")
+            return 1
+    except OSError as e:
+        print(f"MEDIA_READ_ERROR:{_redact(e)}")
+        return 1
+    try:
+        with open(path, "rb") as f:
+            data = f.read()
+    except Exception as e:
+        print(f"MEDIA_READ_ERROR:{_redact(e)}")
+        return 1
+    if not key:
+        client_id = f"muse-wechat-{random.randint(0, 0xFFFFFFFF):08x}"
+    try:
+        up = _upload_media(to_user_id, data, media_type, token)
+        item = _media_item(path, up, media_type, playtime_ms)
+        t0 = time.time()
+        data_resp = _send_item_raw(to_user_id, context_token, item, token,
+                                   client_id=client_id)
+    except Exception as e:
+        _audit_send("media", to_user_id, client_id, "exception",
+                    error=type(e).__name__)
+        _record_send_state(key, client_id, to_user_id, "media",
+                           "uncertain", type(e).__name__)
+        print(f"SEND_UNCERTAIN:{type(e).__name__} outcome unknown; "
+              "check WeChat before re-sending")
+        return 1
+    outcome = _classify_send_response(data_resp, require_message_id=True)
+    _audit_send("media", to_user_id, client_id,
+                "ok" if outcome == "ok" else "app_error",
+                elapsed_ms=int((time.time() - t0) * 1000))
+    if outcome == "token_expired":
+        return _report_token_status()
+    if outcome == "context_expired":
+        _record_send_state(key, client_id, to_user_id, "media",
+                           "deferred_context", "ret=-2")
+        return _report_context_expired(
+            load_contacts().get(to_user_id) or {})
+    if outcome != "ok":
+        _record_send_state(key, client_id, to_user_id, "media",
+                           "dead_letter", _redact(data_resp))
+        print(f"SEND_FAILED:{_redact(data_resp)}")
+        return 1
+    if key:
+        try:
+            _mark_send_ledger_sent(key, client_id)
+        except Exception as e:
+            # Message may already be delivered, but the ledger cannot
+            # confirm it: report unconfirmed, not success. The driver
+            # will not commit the batch, and a retry reuses the same
+            # client_id, which the server dedupes.
+            _audit_send("media", to_user_id, client_id, "ledger_error",
+                        error=type(e).__name__)
+            print(f"LEDGER_WRITE_FAILED:{_redact(e)}")
+            return 1
+    _record_send_state(key, client_id, to_user_id, "media", "sent")
+    _record_send_state(key, client_id, to_user_id, "media", "sent")
+    if data_resp.get("message_id"):
+        # Confirmed success: the media message is quotable from now on.
+        _quote_cache_upsert({str(data_resp["message_id"]): {
+            "text": os.path.basename(path),
+            "kind": ITEM_TYPE_NAMES.get(media_type, "file"),
+            "from": "bot", "at": int(time.time()),
+            "media_path": path}})
+        _record_delivery_pending(str(data_resp["message_id"]), to_user_id,
+                                 client_id, "media")
+    _clear_token_stale()
+    print("SEND_OK")
+    return 0
+
+
+@_keyed_send_locked
+def cmd_proactive_media(to_user_id, path, media_type, playtime_ms=0, key=None, confirm_uncertain=False):
+    """主动推送媒体：只尝试一次；-2 记 deferred，明确拒绝进死信。"""
+    s = load_session()
+    token = s.get("bot_token")
+    if not token:
+        print("NO_TOKEN")
+        return 1
+    blocked = _blocked_send_state(key, confirm_uncertain)
+    if blocked:
+        print(blocked[1])
+        return blocked[0]
+    if key:
+        try:
+            client_id, already_sent = _resolve_send_intent(key)
+        except LedgerCorrupt as e:
+            _audit_send("media", to_user_id, None, "ledger_error",
+                        error=type(e).__name__)
+            print(f"LEDGER_CORRUPT:{_redact(e)}")
+            return 1
+        except Exception as e:
+            # Intent not persisted: abort BEFORE any read or API call.
+            _audit_send("media", to_user_id, None, "ledger_error",
+                        error=type(e).__name__)
+            print(f"LEDGER_ERROR:{_redact(e)}")
+            return 1
+        if already_sent:
+            print("SEND_ALREADY_SENT")
+            return 0
+    contact = load_contacts().get(to_user_id) or {}
+    ctx = contact.get("context_token")
+    if not ctx:
+        print("NO_CONTEXT_TOKEN:ask the owner to send any WeChat "
+              "message to the bot first")
+        return 1
+    _warn_if_context_stale(contact)
+    if not key:
+        client_id = f"muse-wechat-{random.randint(0, 0xFFFFFFFF):08x}"
+    try:
+        if os.path.getsize(path) > MEDIA_MAX_BYTES:
+            print(f"MEDIA_TOO_LARGE:{os.path.basename(path)} exceeds "
+                  f"{MEDIA_MAX_BYTES} bytes, refusing to read it fully "
+                  f"into memory")
+            return 1
+    except OSError as e:
+        print(f"MEDIA_READ_ERROR:{_redact(e)}")
+        return 1
+    try:
+        with open(path, "rb") as f:
+            data = f.read()
+        up = _upload_media(to_user_id, data, media_type, token)
+        item = _media_item(path, up, media_type, playtime_ms)
+        t0 = time.time()
+        data_resp = _send_item_raw(to_user_id, ctx, item, token, client_id=client_id)
+    except Exception as e:
+        _audit_send("media", to_user_id, client_id, "exception",
+                    error=type(e).__name__, attempt=1)
+        _record_send_state(key, client_id, to_user_id, "media",
+                           "uncertain", type(e).__name__)
+        print(f"SEND_UNCERTAIN:{type(e).__name__} outcome unknown; "
+              "check WeChat before re-sending")
+        return 1
+    outcome = _classify_send_response(data_resp, require_message_id=True)
+    _audit_send("media", to_user_id, client_id,
+                "ok" if outcome == "ok" else "app_error",
+                elapsed_ms=int((time.time() - t0) * 1000), attempt=1)
+    if outcome == "token_expired":
+        return _report_token_status()
+    if outcome == "context_expired":
+        _record_send_state(key, client_id, to_user_id, "media",
+                           "deferred_context", "ret=-2")
+        return _report_context_expired(contact)
+    if outcome != "ok":
+        _record_send_state(key, client_id, to_user_id, "media",
+                           "dead_letter", _redact(data_resp))
+        print(f"PROACTIVE_FAILED:{_redact(data_resp)}")
+        return 1
+    if key:
+        try:
+            _mark_send_ledger_sent(key, client_id)
+        except Exception as e:
+            # Message may already be delivered, but the ledger cannot
+            # confirm it: report unconfirmed, not success. The driver
+            # will not commit the batch, and a retry reuses the same
+            # client_id, which the server dedupes.
+            _audit_send("media", to_user_id, client_id, "ledger_error",
+                        error=type(e).__name__)
+            print(f"LEDGER_WRITE_FAILED:{_redact(e)}")
+            return 1
+    _record_send_state(key, client_id, to_user_id, "media", "sent")
+    _record_send_state(key, client_id, to_user_id, "media", "sent")
+    if data_resp.get("message_id"):
+        # Confirmed success: the media message is quotable from now on.
+        _quote_cache_upsert({str(data_resp["message_id"]): {
+            "text": os.path.basename(path),
+            "kind": ITEM_TYPE_NAMES.get(media_type, "file"),
+            "from": "bot", "at": int(time.time()),
+            "media_path": path}})
+        _record_delivery_pending(str(data_resp["message_id"]), to_user_id,
+                                 client_id, "media")
+    _clear_token_stale()
+    print("PROACTIVE_OK")
+    return 0
+
+
+def _fmt_age(seconds):
+    seconds = max(0, int(seconds))
+    if seconds < 90:
+        return f"{seconds}s"
+    if seconds < 5400:
+        return f"{seconds // 60}m"
+    if seconds < 172800:
+        return f"{seconds // 3600}h"
+    return f"{seconds // 86400}d"
+
+
+def _queue_count(path):
+    """(count, corrupt): a queue file that exists but does not
+    parse is corrupt — never report it as empty, or a stuck batch
+    looks like a drained queue. Same strict shape rule as the hook
+    script's queue_count: top level must be an object and .msgs
+    must be an array. A parseable-but-misshapen file (e.g.
+    {"msgs": "invalid"}) is corrupt too — counting a string's
+    length as a message count used to report phantom backlog.
+    Shared by health and stats."""
+    try:
+        with open(path) as f:
+            data = json.load(f)
+    except FileNotFoundError:
+        return 0, False
+    except Exception:
+        return 0, True
+    if not isinstance(data, dict) or not isinstance(data.get("msgs"), list):
+        return 0, True
+    return len(data["msgs"]), False
+
+
+# Shared-context snapshot freshness (design C6): health reports the
+# snapshot's version and age, and warns when it has not been refreshed
+# for over 12 hours — otherwise a silently dead generator is invisible.
+# Missing is only a line, not a warning: a deploy without the snapshot
+# generator is a valid state, and the Worker silently skips a missing
+# snapshot anyway. A present-but-unreadable header is a warning: the
+# file exists, so something is wrong with it.
+SNAPSHOT_STALE_SECONDS = 12 * 3600
+
+
+def _shared_context_snapshot_status(state_dir, now):
+    """(line, warning): one health line for the shared-context snapshot
+    plus a warning string (or None). Never raises."""
+    path = os.path.join(state_dir, "shared-context.md")
+    try:
+        with open(path) as f:
+            header = f.read(4096)
+    except FileNotFoundError:
+        return ("snapshot: missing (shared-context.md not found)", None)
+    except Exception:
+        return ("snapshot: unreadable (shared-context.md could not be read)",
+                "shared-context snapshot could not be read")
+    version = None
+    updated_at = None
+    for ln in header.splitlines():
+        if ln.startswith("version:"):
+            version = ln.split(":", 1)[1].strip()
+        elif ln.startswith("updated_at:"):
+            updated_at = ln.split(":", 1)[1].strip()
+    if not updated_at:
+        return ("snapshot: unreadable (no updated_at in header)",
+                "shared-context snapshot header has no usable updated_at")
+    try:
+        ts = datetime.fromisoformat(
+            updated_at.replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return ("snapshot: unreadable (updated_at is not ISO-8601)",
+                "shared-context snapshot updated_at is not parseable: "
+                f"{updated_at[:40]}")
+    age = max(0, now - int(ts))
+    ver = f"v{version}" if version else "unversioned"
+    line = f"snapshot: {ver}, {_fmt_age(age)} old"
+    if age > SNAPSHOT_STALE_SECONDS:
+        return (line,
+                "shared-context snapshot is stale: last updated "
+                f"{_fmt_age(age)} ago (> 12h) — the generator may have stopped")
+    return (line, None)
+
+
+def cmd_health(offline=False):
+    """Self-check: auth, live token probe, message queue, last poll error.
+    Exit code 0 = healthy, 1 = warnings, 2 = broken."""
+    now = int(time.time())
+    lines, warnings, problems = [], [], []
+    s = load_session()
+    token = s.get("bot_token")
+    if not token:
+        problems.append("not logged in: no bot_token in session, QR login needed")
+    elif s.get("login_at"):
+        lines.append(f"auth: logged in (QR scanned {_fmt_age(now - s['login_at'])} ago)")
+    else:
+        lines.append("auth: logged in (login time unknown)")
+
+    owner = None
+    try:
+        with open(os.path.join(BRIDGE, "owner.json")) as f:
+            owner = json.load(f).get("owner_id")
+    except Exception:
+        pass
+
+    # Live probe: getconfig for a typing ticket — no side effects, does not
+    # touch the message cursor.
+    if token and not offline:
+        ctx = (load_contacts().get(owner) or {}).get("context_token") if owner else None
+        if not ctx:
+            lines.append("probe: skipped (no cached owner context_token)")
+        else:
+            try:
+                data = api("POST", "ilink/bot/getconfig",
+                           {"ilink_user_id": owner, "context_token": ctx,
+                            "base_info": base_info()},
+                           token=token, timeout=12)
+                if data.get("typing_ticket"):
+                    lines.append("probe: token valid (getconfig OK)")
+                elif data.get("code") == -14:
+                    problems.append("token expired (getconfig code -14), re-scan needed")
+                else:
+                    warnings.append(f"probe result unclear: {_redact(data, 80)}")
+            except Exception as e:
+                warnings.append(f"probe failed (network?): {type(e).__name__}")
+    elif token:
+        lines.append("probe: skipped (--offline)")
+
+    # Message queue (hook state dir — same canonical variable and default
+    # as the example hook script; ILINK_HOOK_STATE is a legacy alias)
+    state_dir = (os.environ.get("ILINK_HOOK_STATE_DIR")
+                 or os.environ.get("ILINK_HOOK_STATE")
+                 or os.path.expanduser("~/hooks/state"))
+    pend = os.path.join(state_dir, "ilink-pending.json")
+    proc = os.path.join(state_dir, "ilink-processing.json")
+
+    pend_n, pend_corrupt = _queue_count(pend)
+    if pend_corrupt:
+        warnings.append(
+            f"pending queue is corrupt (unparseable JSON): {pend} — "
+            "the hook quarantines it on its next run; inspect it there")
+    elif pend_n > 0:
+        lines.append(f"queue: {pend_n} message(s) pending")
+    else:
+        lines.append("queue: nothing pending")
+    if os.path.exists(proc):
+        claimed_age = now - int(os.stat(proc).st_ctime)  # ctime = claim time
+        if claimed_age > 600:
+            warnings.append(
+                f"processing claimed {_fmt_age(claimed_age)} ago, still not done "
+                "(worker may be stuck)")
+        else:
+            lines.append(f"queue: processing in flight ({_fmt_age(claimed_age)})")
+    else:
+        lines.append("queue: nothing processing")
+
+    # Shared-context snapshot freshness (design C6): same state dir as
+    # the queue above. A stale snapshot means the hourly generator has
+    # stopped refreshing it, which the Worker would silently tolerate.
+    snap_line, snap_warn = _shared_context_snapshot_status(state_dir, now)
+    lines.append(snap_line)
+    if snap_warn:
+        warnings.append(snap_warn)
+
+    try:
+        lines.append(f"dedupe: {len(load_seen())} message ids recorded")
+    except Exception:
+        pass
+
+    lines.append(f"owners: {len(load_owner_ids())} allowlisted")
+    try:
+        with open(os.path.join(BRIDGE, "unknown_senders.json")) as f:
+            unknown = json.load(f)
+        if unknown:
+            lines.append(f"unknown senders: {len(unknown)} awaiting approval "
+                         "(unknown_senders.json)")
+    except Exception:
+        pass
+    try:
+        _load_send_ledger()
+    except LedgerCorrupt:
+        # Keyed sends fail closed while the ledger is damaged, so this
+        # is a warning, not a snapshot detail: the file is left in
+        # place for inspection, and sends resume only once an operator
+        # has inspected or moved it away.
+        warnings.append(
+            "send ledger is corrupt (unparseable or not an object): "
+            f"{SEND_LEDGER_FILE} — keyed sends abort until it is "
+            "inspected or moved away")
+
+    poll_log = os.path.join(BRIDGE, "poll.log")
+    if os.path.exists(poll_log):
+        try:
+            # L4: read only the tail — poll.log is append-only and
+            # unbounded, and health only needs its last line.
+            with open(poll_log, "rb") as f:
+                f.seek(0, os.SEEK_END)
+                size = f.tell()
+                f.seek(max(0, size - 8192))
+                tail = [ln.strip() for ln in
+                        f.read().decode("utf-8", "replace").splitlines()
+                        if ln.strip()]
+            if tail:
+                lines.append(f"poll: last error {tail[-1][:90]}")
+        except Exception:
+            pass
+
+    for w in warnings:
+        lines.append(f"WARN: {w}")
+    for p in problems:
+        lines.append(f"BAD: {p}")
+    if problems:
+        lines.append("verdict: BAD")
+        print("\n".join(lines))
+        return 2
+    if warnings:
+        lines.append("verdict: WARNINGS")
+        print("\n".join(lines))
+        return 1
+    lines.append("verdict: OK")
+    print("\n".join(lines))
+    return 0
+
+
+# 1x1 transparent PNG (base64) for the smoke-test media leg: a real
+# image upload through the encrypted CDN path, nearly invisible to the
+# owner, and self-describing via the text leg sent just before it.
+_SMOKE_PNG_B64 = (
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk"
+    "+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="
+)
+_SMOKE_TEXT = ("🔥 冒烟测试：这条是 ilink.py smoke-test 发出的测试消息，"
+               "下一条是测试图片，收到请忽略。")
+
+
+def cmd_smoke_test(no_send=False, to_user_id=None):
+    """End-to-end chain check, beyond health's local-state snapshot:
+    login probe, local receive readiness, a real proactive text +
+    image to the owner (unless --no-send), and send-ledger
+    readability. Prints one SMOKE line per check and SMOKE_OK /
+    SMOKE_FAILED; exit 0 only when nothing FAILED (SKIP does not
+    fail). The send legs deliberately reuse cmd_proactive /
+    cmd_proactive_media — the exact production paths, including the
+    tokenless retry — so a PASS means the real chain works, not a
+    rehearsal of it. No --key: every run must really send, or a
+    repeat run would print SEND_ALREADY_SENT and prove nothing. The
+    test image lives in a temp dir (not MEDIA_DIR) so it never enters
+    media retention; the quote-cache entry it leaves behind points at
+    a deleted path, same as any pruned media."""
+    results = []  # (name, status, detail)
+
+    def _check(name, status, detail=""):
+        results.append((name, status, detail))
+
+    # -- target: explicit --to wins, else the primary owner.
+    target = to_user_id
+    if not target:
+        try:
+            with open(os.path.join(BRIDGE, "owner.json")) as f:
+                target = json.load(f).get("owner_id")
+        except Exception:
+            target = None
+        if not target:
+            owners = load_owner_ids()
+            target = sorted(owners)[0] if owners else None
+
+    # -- login: session token + the same live getconfig probe health
+    # uses (no side effects, does not touch the message cursor).
+    # Deliberately NOT getupdates: that is a ~35s long-poll hold, and
+    # a fetch that is never committed would just be redelivered.
+    # A diagnostic reports only: on -14 it must NOT call
+    # _report_token_status, which would flip the token-stale state
+    # machine as a side effect.
+    s = load_session()
+    token = s.get("bot_token")
+    if not token:
+        _check("login", "FAIL", "not logged in: no bot_token in session")
+    else:
+        ctx = (load_contacts().get(target) or {}).get("context_token") if target else None
+        if not ctx:
+            _check("login", "SKIP", "no cached owner context_token for probe")
+        else:
+            try:
+                data = api("POST", "ilink/bot/getconfig",
+                           {"ilink_user_id": target, "context_token": ctx,
+                            "base_info": base_info()},
+                           token=token, timeout=12)
+            except Exception as e:
+                _check("login", "FAIL", f"probe failed: {type(e).__name__}")
+            else:
+                if data.get("typing_ticket"):
+                    _check("login", "PASS", "getconfig OK")
+                elif data.get("code") == -14:
+                    _check("login", "FAIL", "token expired (getconfig code -14)")
+                else:
+                    _check("login", "FAIL", f"probe unclear: {_redact(data, 80)}")
+
+    # -- receive: local readiness of the inbound path (dirs writable,
+    # session parses). The live poll loop is exercised by the hook
+    # every few seconds; poll.log carries its errors.
+    recv_problems = []
+    if not (os.path.isdir(BRIDGE) and os.access(BRIDGE, os.W_OK)):
+        recv_problems.append("data dir not writable")
+    if not (os.path.isdir(MEDIA_DIR) and os.access(MEDIA_DIR, os.W_OK)):
+        recv_problems.append("media dir not writable")
+    try:
+        with open(SESSION_FILE) as f:
+            sdata = json.load(f)
+        if not isinstance(sdata, dict):
+            recv_problems.append("session is not an object")
+    except FileNotFoundError:
+        recv_problems.append("no session file")
+    except Exception as e:
+        recv_problems.append(f"session unreadable: {type(e).__name__}")
+    if recv_problems:
+        _check("receive", "FAIL", "; ".join(recv_problems))
+    else:
+        _check("receive", "PASS", "dirs writable, session parses")
+
+    # -- send / media: real proactive legs, their stdout swallowed so
+    # the report stays one line per check; return codes decide, with
+    # the swallowed last line as the failure detail when present.
+    def _run_leg(func, *args):
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            code = func(*args)
+        out = buf.getvalue().strip().splitlines()
+        return code, (out[-1][:80] if out else f"exited {code}")
+
+    if no_send:
+        _check("send", "SKIP", "--no-send")
+        _check("media", "SKIP", "--no-send")
+    elif not target:
+        _check("send", "FAIL", "no owner configured (bind first)")
+        _check("media", "SKIP", "no target to send to")
+    else:
+        code, detail = _run_leg(cmd_proactive, target, _SMOKE_TEXT)
+        if code == 0:
+            _check("send", "PASS", f"PROACTIVE_OK to {target}")
+        else:
+            _check("send", "FAIL", detail)
+        tmp_path = None
+        try:
+            fd, tmp_path = tempfile.mkstemp(suffix=".png", prefix="ilink-smoke-")
+            with os.fdopen(fd, "wb") as f:
+                f.write(base64.b64decode(_SMOKE_PNG_B64))
+            code, detail = _run_leg(cmd_proactive_media, target, tmp_path, 2)
+            if code == 0:
+                _check("media", "PASS", "proactive image OK")
+            else:
+                _check("media", "FAIL", detail)
+        except Exception as e:
+            _check("media", "FAIL", f"media leg error: {type(e).__name__}")
+        finally:
+            if tmp_path:
+                with contextlib.suppress(OSError):
+                    os.unlink(tmp_path)
+
+    # -- ledger: a corrupt ledger fail-closes every keyed send, so it
+    # is a chain failure here, not health's warning.
+    try:
+        book = _load_send_ledger()
+    except LedgerCorrupt as e:
+        _check("ledger", "FAIL", f"ledger corrupt: {e}")
+    except Exception as e:
+        _check("ledger", "FAIL", f"ledger unreadable: {type(e).__name__}")
+    else:
+        _check("ledger", "PASS", f"{len(book)} entries")
+
+    for name, status, detail in results:
+        print(f"SMOKE {name}: {status}" + (f" ({detail})" if detail else ""))
+    failed = [n for n, st, _ in results if st == "FAIL"]
+    if failed:
+        print(f"SMOKE_FAILED: {', '.join(failed)}")
+        return 1
+    print("SMOKE_OK")
+    return 0
+
+
+def _hook_state_dir():
+    """Canonical hook state dir — same expression and default as
+    cmd_health and the example hook script (ILINK_HOOK_STATE is the
+    legacy alias)."""
+    return (os.environ.get("ILINK_HOOK_STATE_DIR")
+            or os.environ.get("ILINK_HOOK_STATE")
+            or os.path.expanduser("~/hooks/state"))
+
+
+def cmd_watchdog(max_age_mins=WATCHDOG_MAX_AGE_MINS):
+    """Dead-man's switch for the hook driver. The hook touches
+    ilink-heartbeat on every run (quiet runs included — they write
+    nothing to poll.log, so the heartbeat is the only proof the hook
+    is alive). If the heartbeat is older than max_age_mins, or has
+    never existed, the hook is presumed dead. Alert transitions are
+    tracked in ilink-watchdog-state.json so a cron driver stays
+    silent on healthy runs, reports the first stale sighting once
+    (WATCHDOG_ALERT), repeats only as WATCHDOG_STALE, and reports
+    recovery once (WATCHDOG_RECOVERED). A maintenance flag file
+    ilink-watchdog-off silences everything — touch it while the
+    bridge is intentionally stopped, remove it after. Exit 0 when
+    fresh, recovered or disabled; 1 when stale."""
+    state_dir = _hook_state_dir()
+    if os.path.exists(os.path.join(state_dir, "ilink-watchdog-off")):
+        print("WATCHDOG_DISABLED")
+        return 0
+    hb = os.path.join(state_dir, "ilink-heartbeat")
+    now = int(time.time())
+    try:
+        age = now - int(os.stat(hb).st_mtime)
+    except OSError:
+        age = None
+    state_path = os.path.join(state_dir, "ilink-watchdog-state.json")
+    try:
+        with open(state_path) as f:
+            alerted = bool(json.load(f).get("alerted"))
+    except Exception:
+        alerted = False
+
+    def _set_alerted(value):
+        try:
+            _atomic_write(state_path,
+                          lambda f: json.dump({"alerted": value}, f),
+                          mode=None)
+        except Exception:
+            pass
+
+    if age is None or age > max_age_mins * 60:
+        detail = ("no heartbeat yet" if age is None
+                  else f"heartbeat {_fmt_age(age)} old")
+        if not alerted:
+            _set_alerted(True)
+            print(f"WATCHDOG_ALERT:{detail}")
+        else:
+            print(f"WATCHDOG_STALE:{detail}")
+        return 1
+    if alerted:
+        _set_alerted(False)
+        print("WATCHDOG_RECOVERED")
+        return 0
+    print(f"WATCHDOG_OK:heartbeat {_fmt_age(age)} old")
+    return 0
+
+
+def cmd_rotate_chatlog():
+    """Archive chatlog.md lines from past months into per-month files
+    (chatlog-YYYY-MM.md), keeping current-month and undated lines in
+    place. Idempotent: a second run finds nothing old and prints
+    ROTATE_NOTHING. The worker reads the last 30 lines of chatlog.md,
+    which rotation never breaks — current-month lines stay, and
+    archives are named by month for manual lookup. A missing chatlog
+    is ROTATE_NOTHING, not an error. Exit 0 on success or nothing to
+    do, 1 only on a write failure."""
+    path = os.path.join(BRIDGE, "chatlog.md")
+    try:
+        with open(path) as f:
+            lines = f.readlines()
+    except FileNotFoundError:
+        print("ROTATE_NOTHING:no chatlog")
+        return 0
+    cur_month = time.strftime("%Y-%m", time.localtime())
+    keep = []
+    archived = {}
+    for line in lines:
+        m = re.match(r"\[(\d{4}-\d{2})-\d{2}", line)
+        month = m.group(1) if m else None
+        if month and month != cur_month:
+            archived.setdefault(month, []).append(line)
+        else:
+            keep.append(line)
+    if not archived:
+        print("ROTATE_NOTHING:nothing from past months")
+        return 0
+    try:
+        for month, mls in sorted(archived.items()):
+            with open(os.path.join(BRIDGE, f"chatlog-{month}.md"),
+                      "a") as f:
+                f.writelines(mls)
+        tmp = path + ".tmp-rotate"
+        with open(tmp, "w") as f:
+            f.writelines(keep)
+        os.replace(tmp, path)
+    except OSError as e:
+        print(f"ROTATE_FAILED:{type(e).__name__}")
+        return 1
+    total = sum(len(v) for v in archived.values())
+    print(f"ROTATE_OK:archived {total} line(s) into "
+          f"{len(archived)} month file(s)")
+    return 0
+
+
+def _copy_file(src, dst):
+    with open(src, "rb") as f_in, open(dst, "wb") as f_out:
+        f_out.write(f_in.read())
+
+def _verify_python_source(source):
+    """Compile check only (no execution). Error string or None."""
+    try:
+        compile(source, "<backup>", "exec")
+    except Exception as e:
+        return str(e)
+    return None
+
+
+def _verify_shell_source(source):
+    """bash -n check via a temp file. Error string or None."""
+    import subprocess
+    with tempfile.NamedTemporaryFile("w", suffix=".sh", delete=False) as f:
+        f.write(source)
+        tmp = f.name
+    try:
+        r = subprocess.run(["bash", "-n", tmp], capture_output=True,
+                           timeout=30)
+    finally:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+    if r.returncode != 0:
+        return r.stderr.decode("utf-8", "replace").strip() or "bash -n failed"
+    return None
+
+
+def _newest_backup(target):
+    """Newest '<target>.bak-*' file by mtime, or None. Covers both
+    manual backup schemes ('.bak-<label>'). Pre-rollback copies ('.bak-pre-rollback-*')
+    are valid sources too — rolling back twice returns to the state
+    before the first rollback."""
+    d = os.path.dirname(target) or "."
+    base = os.path.basename(target) + ".bak-"
+    try:
+        names = os.listdir(d)
+    except OSError:
+        return None
+    cands = [os.path.join(d, n) for n in names
+             if n.startswith(base) and os.path.isfile(os.path.join(d, n))]
+    if not cands:
+        return None
+    return max(cands, key=lambda p: os.stat(p).st_mtime)
+
+
+def cmd_rollback(hook_dir=None, script_path=None):
+    """Restore ilink.py (and, with --hook-dir, the hook scripts) from
+    the newest .bak-* backup next to each file — manual backups
+    and the port script leave behind. All-or-nothing: every target
+    must have a backup and every backup must verify (compile check
+    for ilink.py, bash -n for hook scripts) before anything is
+    swapped. Current files are first copied to
+    '.bak-pre-rollback-<epoch>' so a rollback is itself reversible.
+    State files are never touched, and the
+    worker contract (AGENTS.md) is not rolled back — it is manual
+    anyway. After swapping, the restored script's health --offline
+    runs best-effort and its verdict is reported (HEALTH:<verdict>)
+    without changing the exit code. Prints ROLLBACK_OK:<backup> plus
+    RESTORED lines, or ROLLBACK_FAILED:<reason>. Exit 0/1."""
+    if script_path is None:
+        script_path = os.path.abspath(__file__)
+    targets = [("ilink.py", script_path)]
+    if hook_dir:
+        for name in HOOK_SCRIPT_FILES:
+            targets.append((name, os.path.join(hook_dir, name)))
+    plan = []  # (kind, target, backup, content)
+    for kind, target in targets:
+        backup = _newest_backup(target)
+        if backup is None:
+            print(f"ROLLBACK_FAILED:no-backup:{kind}")
+            return 1
+        try:
+            with open(backup) as f:
+                content = f.read()
+        except OSError as e:
+            print(f"ROLLBACK_FAILED:read:{kind}:{type(e).__name__}")
+            return 1
+        err = (_verify_python_source(content) if kind == "ilink.py"
+               else _verify_shell_source(content))
+        if err:
+            print(f"ROLLBACK_FAILED:verify:{kind}:{err[:200]}")
+            return 1
+        plan.append((kind, target, backup, content))
+    for kind, target, backup, content in plan:
+        if os.path.exists(target):
+            _copy_file(target,
+                       target + f".bak-pre-rollback-{int(time.time())}")
+        tmp = target + f".tmp-rollback-{os.getpid()}"
+        try:
+            mode = os.stat(target).st_mode & 0o777
+        except OSError:
+            mode = 0o644
+        with open(tmp, "w") as f:
+            f.write(content)
+        os.chmod(tmp, mode)
+        os.replace(tmp, target)
+    # Best-effort health check of the restored script: it proves the
+    # restored file not only compiles but runs. Informational only —
+    # a stale token makes health return 2, which must not fail a
+    # restore that itself succeeded, so the verdict never changes
+    # this command's exit code.
+    health_verdict = None
+    try:
+        import subprocess
+        proc = subprocess.run(
+            [sys.executable, script_path, "health", "--offline"],
+            capture_output=True, text=True, timeout=30)
+        for line in proc.stdout.splitlines():
+            if line.startswith("verdict: "):
+                health_verdict = line.split("verdict: ", 1)[1]
+                break
+    except Exception:
+        pass
+    print(f"ROLLBACK_OK:{os.path.basename(plan[0][2])}")
+    for kind, target, backup, content in plan:
+        print(f"RESTORED:{kind} from {os.path.basename(backup)}")
+    if health_verdict:
+        print(f"HEALTH:{health_verdict}")
+    return 0
+
+
+def cmd_stats():
+    """Offline snapshot from local files only (no server calls, so it
+    works while the bridge is down). Today's chatlog exchanges and
+    send-audit outcomes (local-midnight boundary), send-ledger size,
+    quote-cache size, media dir usage, session age, and queue backlog
+    (same strict queue rule as health). A missing file is a zero,
+    never a failure — stats is a diagnostic, so exit code is always
+    0."""
+    today = time.strftime("%Y-%m-%d", time.localtime())
+    try:
+        today_start = int(time.mktime(time.strptime(today, "%Y-%m-%d")))
+    except Exception:
+        today_start = 0
+    out = ["STATS"]
+    user_n = bot_n = 0
+    try:
+        with open(os.path.join(BRIDGE, "chatlog.md")) as f:
+            for line in f:
+                if line.startswith(f"[{today}"):
+                    if "] 用户：" in line:
+                        user_n += 1
+                    elif "] 我：" in line:
+                        bot_n += 1
+    except OSError:
+        pass
+    out.append(f"chatlog today: {user_n} user / {bot_n} bot lines")
+    ok_n = fail_n = 0
+    try:
+        with open(SEND_AUDIT_FILE) as f:
+            for line in f:
+                try:
+                    entry = json.loads(line)
+                    if int(entry.get("ts", 0) or 0) < today_start:
+                        continue
+                    if entry.get("result") == "ok":
+                        ok_n += 1
+                    else:
+                        fail_n += 1
+                except (ValueError, AttributeError, TypeError):
+                    # A corrupt audit line (non-numeric ts, a JSON
+                    # array instead of an object, ...) must never
+                    # crash stats: skip it and keep counting.
+                    continue
+    except OSError:
+        pass
+    out.append(f"sends today: {ok_n} ok / {fail_n} failed")
+    try:
+        out.append(f"ledger: {len(_load_send_ledger())} entries")
+    except LedgerCorrupt:
+        out.append("ledger: CORRUPT (fail-closed, see health)")
+    except Exception:
+        out.append("ledger: unreadable")
+    try:
+        cache = _load_quote_cache()
+        out.append(f"quote cache: {len(cache['by_id'])} entries, "
+                   f"{len(cache['by_svr'])} svr mappings")
+    except Exception:
+        out.append("quote cache: unreadable")
+    try:
+        names = os.listdir(MEDIA_DIR)
+        total = 0
+        for name in names:
+            try:
+                total += os.path.getsize(os.path.join(MEDIA_DIR, name))
+            except OSError:
+                pass
+        out.append(f"media: {len(names)} file(s), "
+                   f"{total / (1024 * 1024):.1f} MB")
+    except OSError:
+        out.append("media: no dir yet")
+    try:
+        sess = load_session()
+        if sess and sess.get("login_at"):
+            out.append("session: logged in "
+                       f"({_fmt_age(int(time.time()) - int(sess['login_at']))} ago)")
+        elif sess:
+            out.append("session: present (no login_at)")
+        else:
+            out.append("session: none")
+    except Exception:
+        out.append("session: unreadable")
+    pend_n, pend_corrupt = _queue_count(
+        os.path.join(_hook_state_dir(), "ilink-pending.json"))
+    if pend_corrupt:
+        out.append("queue: pending CORRUPT (hook quarantines it)")
+    else:
+        out.append(f"queue: {pend_n} pending")
+    for line in out:
+        print(line if line == "STATS" else f"STATS {line}")
+    return 0
+
+
+def cmd_preflight():
+    """Pre-login environment check for first-time deployers: Python
+    version (>= 3.10), cryptography importable (media decryption
+    depends on it — a missing module once broke decryption silently),
+    network reachability to the iLink API host (any HTTP response at
+    all, even an error status, proves network + TLS work), and data /
+    media dir writability. No login needed, no state touched.
+    Prints PREFLIGHT lines + PREFLIGHT_OK / PREFLIGHT_FAILED.
+    Exit 0/1."""
+    results = []
+
+    def _check(name, ok, detail):
+        results.append((name, ok, detail))
+
+    if sys.version_info >= (3, 10):
+        _check("python", True, ".".join(map(str, sys.version_info[:3])))
+    else:
+        _check("python", False,
+               f"{'.'.join(map(str, sys.version_info[:3]))} < 3.10")
+    try:
+        import cryptography  # noqa: F401  (presence is the check)
+        _check("cryptography", True, "importable")
+    except ImportError:
+        _check("cryptography", False,
+               "not installed (pip install cryptography)")
+    try:
+        _urlopen(urllib.request.Request(BASE_URL, method="GET"), timeout=8)
+        _check("network", True, "ilinkai reachable")
+    except urllib.error.HTTPError:
+        _check("network", True, "ilinkai answered (HTTP error status)")
+    except Exception as e:
+        _check("network", False, f"unreachable: {type(e).__name__}")
+    for name, path in (("data dir", BRIDGE), ("media dir", MEDIA_DIR)):
+        if os.path.isdir(path) and os.access(path, os.W_OK):
+            _check(name, True, path)
+        else:
+            _check(name, False, f"{path} not writable")
+    for name, ok, detail in results:
+        print(f"PREFLIGHT {name}: {'PASS' if ok else 'FAIL'} ({detail})")
+    failed = [n for n, ok, _ in results if not ok]
+    if failed:
+        print(f"PREFLIGHT_FAILED: {', '.join(failed)}")
+        return 1
+    print("PREFLIGHT_OK")
+    return 0
+
+
+# --- Doctor / uninstall -------------------------------------------------------
+def cmd_doctor():
+    """One-command local status summary (no network, no secrets printed)."""
+    sess = load_session()
+    owners = load_owner_ids()
+    state_dir = _hook_state_dir()
+    pending = _queue_count(os.path.join(state_dir, "ilink-pending.json"))
+    processing = _queue_count(
+        os.path.join(state_dir, "ilink-processing.json"))
+    book = _load_send_state()
+    counts = {}
+    for ent in book.values():
+        if isinstance(ent, dict):
+            counts[ent.get("status")] = counts.get(ent.get("status"), 0) + 1
+    last_audit = None
+    try:
+        with open(SEND_AUDIT_FILE) as f:
+            lines = f.readlines()
+        for line in reversed(lines):
+            try:
+                last_audit = json.loads(line)
+                break
+            except ValueError:
+                continue
+    except OSError:
+        pass
+    contact = {}
+    if owners:
+        contact = load_contacts().get(sorted(owners)[0]) or {}
+    age = _context_age_secs(contact)
+    base = validate_wechat_url(sess.get("baseurl") or "") or BASE_URL
+    print("DOCTOR muse-wechat-bridge " + VERSION)
+    print(f"login: {'present' if sess.get('bot_token') else 'missing'}"
+          f" base_host={urllib.parse.urlsplit(base).hostname}")
+    print(f"owners: {len(owners)} (allowlist default-deny)")
+    print(f"queue: pending={pending} processing={processing}")
+    print(f"context_age_secs: {age if age is not None else 'unknown'}")
+    if last_audit:
+        print(f"last_send: result={last_audit.get('result')} "
+              f"direction={last_audit.get('direction')} "
+              f"ts={last_audit.get('ts')}")
+    else:
+        print("last_send: none recorded")
+    print(f"dead_letter: {counts.get('dead_letter', 0)}")
+    print(f"uncertain: {counts.get('uncertain', 0)}")
+    print(f"deferred_context: {counts.get('deferred_context', 0)}")
+    print("DOCTOR_OK" if sess.get("bot_token") and owners
+          else "DOCTOR_WARN:login or owner binding incomplete")
+    return 0 if sess.get("bot_token") and owners else 1
+
+
+# Files this bridge owns inside its data / hook-state directories.
+# Uninstall touches ONLY these names; anything else is preserved.
+_OWNED_DATA_FILES = (
+    "session.json", "owner.json", "contacts.json", "seen_ids.json",
+    "send_audit.jsonl", "send_ledger.json", "send_ledger.lock",
+    "delivery_pending.json", "quote_cache.json", "quote_cache.lock",
+    "unknown_senders.json", "bind_state.json", "bind.lock",
+    "token_stale.json", "lifecycle.json", "send_state.json",
+    "poll.log", "alert-state.json", "rescan_notified", "chatlog.md",
+    "qrcode.png", "qrcode.jpg", "qrcode.jpeg", "qrcode.gif",
+    "qrcode.webp",
+)
+_OWNED_STATE_FILES = (
+    "ilink-pending.json", "ilink-processing.json", "ilink-warm.json",
+    "ilink-commit-pending.json", "ilink-heartbeat", "ilink-watch.lock",
+    "ilink-driver.lock", "ilink-wake-state.json", "memory-events.jsonl",
+)
+
+
+def cmd_uninstall(confirm=False):
+    """Preview (default) or remove bridge-owned state files.
+
+    Never deletes the repository code, never touches unrelated files in
+    the data/state directories, and refuses obviously wrong roots."""
+    import shutil
+    data_dir = os.path.abspath(BRIDGE)
+    state_dir = os.path.abspath(_hook_state_dir())
+    for d in (data_dir, state_dir):
+        if d in ("/", os.path.expanduser("~")):
+            print(f"UNINSTALL_REFUSED:unsafe directory {d}")
+            return 2
+    targets = []
+    for name in _OWNED_DATA_FILES:
+        path = os.path.join(data_dir, name)
+        if os.path.lexists(path):
+            targets.append(path)
+    media = os.path.join(data_dir, "media")
+    if os.path.isdir(media):
+        targets.append(media)
+    for name in _OWNED_STATE_FILES:
+        path = os.path.join(state_dir, name)
+        if os.path.lexists(path):
+            targets.append(path)
+    print(f"UNINSTALL_{'CONFIRMED' if confirm else 'PREVIEW'}:"
+          f"{len(targets)} bridge-owned path(s)")
+    for path in targets:
+        print(f"  {path}")
+    print("Unrelated files in those directories are preserved. "
+          "Repository code is not deleted; remove it manually if wanted. "
+          "Also disable the hook/cron and unbind in WeChat ClawBot.")
+    if not confirm:
+        print("Re-run with --confirm to delete exactly the paths above.")
+        return 0
+    for path in targets:
+        if os.path.isdir(path) and not os.path.islink(path):
+            shutil.rmtree(path)
+        else:
+            os.remove(path)
+    print("UNINSTALL_OK")
+    return 0
+
+
+def _pop_key(args):
+    """Extract a trailing '--key <id>' pair from an argv tail.
+    Returns (key_or_None, remaining_args). A '--key' with no following
+    value is ignored rather than crashing."""
+    rest = list(args)
+    key = None
+    if "--key" in rest:
+        i = rest.index("--key")
+        if i + 1 < len(rest):
+            key = rest[i + 1]
+            del rest[i:i + 2]
+    return key, rest
+
+
+def _pop_flag(args, flag):
+    return flag in args, [a for a in args if a != flag]
+
+
+def _int_arg(value, usage):
+    """Parse an int CLI arg; on failure print usage and return None
+    (callers return exit 2) instead of an uncaught ValueError."""
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        print(f"usage: {usage}", file=sys.stderr)
+        return None
+
+
+def _need(argv, n, usage):
+    """Arg-count guard: missing args print usage to stderr and exit 2
+    instead of raising a bare IndexError traceback."""
+    if len(argv) < n:
+        print(f"usage: {usage}", file=sys.stderr)
+        return False
+    return True
+
+
+def main(argv):
+    """CLI dispatch. Returns an exit code (does not call sys.exit itself,
+    so tests can call it directly)."""
+    cmd = argv[1] if len(argv) > 1 else ""
+    if cmd == "qrcode":
+        cmd_qrcode()
+        return 0
+    if cmd == "login":
+        if not _need(argv, 3, "ilink.py login <qrcode> [wait_secs]"):
+            return 2
+        if len(argv) > 3:
+            wait = _int_arg(argv[3], "ilink.py login <qrcode> [wait_secs]")
+            if wait is None:
+                return 2
+        else:
+            wait = 300
+        return cmd_login(argv[2], wait)
+    if cmd == "bind":
+        # Fallback only: preferred binding is automatic from the
+        # ilink_user_id returned at scan-login. The first-sender window
+        # is a race, so it requires an explicit flag and the owner
+        # present. Resuming a pending welcome needs no flag.
+        allow, rest = _pop_flag(argv[2:], "--allow-first-sender")
+        if rest:
+            secs = _int_arg(rest[0], "ilink.py bind [seconds] "
+                                     "--allow-first-sender")
+            if secs is None:
+                return 2
+        else:
+            secs = BIND_DEFAULT_SECONDS
+        if not allow and not load_bind_state() and not load_owner_ids():
+            print("BIND_REQUIRES_FLAG:scan-login normally auto-binds "
+                  "the owner from ilink_user_id. Only if the server "
+                  "did not return one, re-run with "
+                  "--allow-first-sender while the owner is present "
+                  "and ready to message the bot immediately.")
+            return 2
+        return cmd_bind(secs)
+    if cmd == "poll":
+        return cmd_poll()
+    if cmd == "commit":
+        return cmd_commit()
+    if cmd == "health":
+        return cmd_health(offline="--offline" in argv)
+    if cmd == "smoke-test":
+        no_send = "--no-send" in argv
+        to = None
+        args = [a for a in argv[2:] if a != "--no-send"]
+        for i, a in enumerate(args):
+            if a == "--to" and i + 1 < len(args):
+                to = args[i + 1]
+        return cmd_smoke_test(no_send=no_send, to_user_id=to)
+    if cmd == "watchdog":
+        age = WATCHDOG_MAX_AGE_MINS
+        args = argv[2:]
+        for i, a in enumerate(args):
+            if a == "--max-age-mins" and i + 1 < len(args):
+                parsed = _int_arg(args[i + 1],
+                                  "ilink.py watchdog [--max-age-mins N]")
+                if parsed is None:
+                    return 2
+                age = parsed
+        return cmd_watchdog(age)
+    if cmd == "rotate-chatlog":
+        return cmd_rotate_chatlog()
+    if cmd == "rollback":
+        hook_dir = None
+        args = argv[2:]
+        for i, a in enumerate(args):
+            if a == "--hook-dir" and i + 1 < len(args):
+                hook_dir = args[i + 1]
+        return cmd_rollback(hook_dir=hook_dir)
+    if cmd == "stats":
+        return cmd_stats()
+    if cmd == "preflight":
+        return cmd_preflight()
+    if cmd == "prune-media":
+        dry_run = "--dry-run" in argv
+        age = MEDIA_PRUNE_MAX_AGE_DAYS
+        total_mb = MEDIA_PRUNE_MAX_TOTAL_BYTES // (1024 * 1024)
+        args = [a for a in argv[2:] if a != "--dry-run"]
+        for i, a in enumerate(args):
+            if a == "--max-age-days" and i + 1 < len(args):
+                parsed = _int_arg(args[i + 1],
+                                  "ilink.py prune-media [--max-age-days N]")
+                if parsed is None:
+                    return 2
+                age = parsed
+            if a == "--max-total-mb" and i + 1 < len(args):
+                parsed = _int_arg(args[i + 1],
+                                  "ilink.py prune-media [--max-total-mb N]")
+                if parsed is None:
+                    return 2
+                total_mb = parsed
+        return cmd_prune_media(age, total_mb * 1024 * 1024, dry_run)
+    if cmd in ("version-check", "update-to", "subscribe", "unsubscribe"):
+        return cmd_manual_update_only(cmd)
+    if cmd in ("doctor", "status"):
+        return cmd_doctor()
+    if cmd == "dead-letters":
+        return cmd_send_state_list("dead_letter")
+    if cmd == "uncertain":
+        return cmd_send_state_list("uncertain")
+    if cmd == "deferred":
+        return cmd_send_state_list("deferred_context")
+    if cmd == "notify-start":
+        return cmd_notify("start")
+    if cmd == "notify-stop":
+        return cmd_notify("stop")
+    if cmd == "uninstall":
+        return cmd_uninstall(confirm="--confirm" in argv)
+    if cmd == "send-segments":
+        if not _need(argv, 5, "ilink.py send-segments <to> <ctx> - "
+                              "[--key <id>] [--confirm-uncertain]"):
+            return 2
+        key, rest = _pop_key(argv[5:])
+        confirm, _ = _pop_flag(rest, "--confirm-uncertain")
+        return cmd_send_segments(argv[2], argv[3], argv[4], key=key,
+                                 confirm_uncertain=confirm)
+    if cmd == "send":
+        if not _need(argv, 5, "ilink.py send <to> <ctx> <text> [--key <id>]"):
+            return 2
+        key, rest = _pop_key(argv[5:])
+        confirm, _ = _pop_flag(rest, "--confirm-uncertain")
+        return cmd_send(argv[2], argv[3], argv[4], key=key,
+                        confirm_uncertain=confirm)
+    if cmd == "proactive":
+        if not _need(argv, 4, "ilink.py proactive <to> <text> [--key <id>]"):
+            return 2
+        key, rest = _pop_key(argv[4:])
+        confirm, _ = _pop_flag(rest, "--confirm-uncertain")
+        return cmd_proactive(argv[2], argv[3], key=key,
+                             confirm_uncertain=confirm)
+    if cmd == "typing":
+        if not _need(argv, 4, "ilink.py typing <to> <start|stop>"):
+            return 2
+        return cmd_typing(argv[2], argv[3])
+    if cmd in ("send-image", "send-file", "send-video"):
+        if not _need(argv, 5, f"ilink.py {cmd} <to> <ctx> <path> [--key <id>]"):
+            return 2
+        key, rest = _pop_key(argv[5:])
+        confirm, _ = _pop_flag(rest, "--confirm-uncertain")
+        return cmd_send_media(argv[2], argv[3], argv[4],
+                              {"send-image": 2, "send-file": 4,
+                               "send-video": 5}[cmd], key=key,
+                              confirm_uncertain=confirm)
+    if cmd == "send-voice":
+        if not _need(argv, 5, "ilink.py send-voice <to> <ctx> <path> [playtime_ms] [--key <id>]"):
+            return 2
+        key, rest = _pop_key(argv[5:])
+        if rest:
+            playtime = _int_arg(rest[0], "ilink.py send-voice <to> <ctx> <path> [playtime_ms]")
+            if playtime is None:
+                return 2
+        else:
+            playtime = 0
+        return cmd_send_media(argv[2], argv[3], argv[4], 3, playtime, key=key)
+    if cmd in ("proactive-image", "proactive-file", "proactive-video"):
+        if not _need(argv, 4, f"ilink.py {cmd} <to> <path> [--key <id>]"):
+            return 2
+        key, rest = _pop_key(argv[4:])
+        confirm, _ = _pop_flag(rest, "--confirm-uncertain")
+        return cmd_proactive_media(argv[2], argv[3],
+                                   {"proactive-image": 2, "proactive-file": 4,
+                                    "proactive-video": 5}[cmd], key=key,
+                                   confirm_uncertain=confirm)
+    if cmd == "proactive-voice":
+        if not _need(argv, 4, "ilink.py proactive-voice <to> <path> [playtime_ms] [--key <id>]"):
+            return 2
+        key, rest = _pop_key(argv[4:])
+        if rest:
+            playtime = _int_arg(rest[0], "ilink.py proactive-voice <to> <path> [playtime_ms]")
+            if playtime is None:
+                return 2
+        else:
+            playtime = 0
+        return cmd_proactive_media(argv[2], argv[3], 3, playtime, key=key)
+    print(__doc__)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))
