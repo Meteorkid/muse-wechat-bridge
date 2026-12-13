@@ -12,8 +12,13 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 VENV_PY = os.path.join(HERE, ".venv", "bin", "python")
 REAL = os.path.join(HERE, "ilink.py")
 
+# NOTE: compare sys.prefix, not realpath(sys.executable): a venv python is
+# usually a symlink to the system python, so realpaths match and the hop
+# would be skipped, losing venv site-packages (cryptography). Real bug
+# found 2026-12-13 when an inbound image could not be decrypted.
+VENV_DIR = os.path.join(HERE, ".venv")
 if os.path.exists(VENV_PY) and \
-        os.path.realpath(sys.executable) != os.path.realpath(VENV_PY):
+        os.path.realpath(sys.prefix) != os.path.realpath(VENV_DIR):
     os.execv(VENV_PY, [VENV_PY, REAL] + sys.argv[1:])
 
 sys.argv = [REAL] + sys.argv[1:]

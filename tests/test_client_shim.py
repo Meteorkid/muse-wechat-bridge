@@ -1,0 +1,22 @@
+"""Regression: ilink-client shim must hop into the venv.
+
+A venv python is usually a symlink to the system python, so comparing
+realpath(sys.executable) wrongly concluded "already in venv" and media
+decryption failed with missing cryptography (found live 2026-12-13).
+The shim must compare sys.prefix against the venv directory instead.
+"""
+import pathlib
+import unittest
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+
+
+class ClientShimTest(unittest.TestCase):
+    def test_shim_compares_prefix_not_executable_realpath(self):
+        src = (ROOT / "ilink-client.py").read_text()
+        self.assertIn("sys.prefix", src)
+        self.assertNotIn("realpath(sys.executable)", src)
+
+
+if __name__ == "__main__":
+    unittest.main()
